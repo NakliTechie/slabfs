@@ -1,0 +1,18 @@
+# Rust
+/target
+Cargo.lock
+
+# Plans (symlinked into ~/Code/plans)
+/plan
+
+# Artifacts & temp
+/.artifacts/
+/tmp/
+*.zip
+*.tar.gz
+*.profraw
+*.perf
+
+# OS
+.DS_Store
+Thumbs.db

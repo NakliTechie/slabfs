@@ -1,0 +1,8 @@
+[package]
+name = "slabfs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Object-storage-backed POSIX filesystem in Rust with FastCDC slabs, SlateDB metadata, hybrid caching, and async Tantivy + vector search."
+
+[dependencies]
