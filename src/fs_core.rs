@@ -1,0 +1,360 @@
+//! Core POSIX filesystem engine (`SlabFsCore`) composing `SlabStore` + `MetaStore`.
+//!
+//! Handles full-file writes, random-offset overwrites via extent splicing,
+//! truncate (shrink & zero-extend), path traversal, and durability flushes.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::Result;
+use object_store::ObjectStore;
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::meta::{
+    DirEntry, InodeAttr, InodeKind, MetaError, MetaResult, MetaStore, MutationEvent, ROOT_INO,
+    split_parent_leaf,
+};
+use crate::slab::{
+    ChunkHash, ChunkLocation, FileExtent, SlabConfig, SlabStatsSnapshot, SlabStore, SyncChunkCache,
+};
+
+/// Tool manifest entry (Build Doctrine: "two doors, one core").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub person_only: bool,
+}
+
+pub fn cli_manifest() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec {
+            name: "info",
+            summary: "Print slabfs version, capabilities, and storage/search architecture",
+            person_only: false,
+        },
+        CommandSpec {
+            name: "manifest",
+            summary: "Emit the machine-readable JSON tool manifest",
+            person_only: false,
+        },
+        CommandSpec {
+            name: "mount",
+            summary: "Serve a slabfs bucket over NFSv3 (macOS/Linux) or FUSE (Linux)",
+            person_only: false,
+        },
+        CommandSpec {
+            name: "search",
+            summary: "Run hybrid BM25 (Tantivy) + AST vector (RRF) search over indexed workspace",
+            person_only: false,
+        },
+        CommandSpec {
+            name: "bench",
+            summary: "Run reproducible small-file, build, and concurrent-search benchmarks",
+            person_only: false,
+        },
+        CommandSpec {
+            name: "purge-bucket",
+            summary: "Destructively wipe all slabs and metadata from a remote bucket",
+            person_only: true,
+        },
+    ]
+}
+
+pub struct SlabFsCore {
+    pub slabs: SlabStore,
+    pub meta: MetaStore,
+    /// In-memory index of known chunk locations (populated lazily from SlateDB
+    /// and eagerly on ingest) so reads and dedup checks stay O(1) without extra
+    /// metadata lookups.
+    chunk_index: RwLock<HashMap<ChunkHash, ChunkLocation>>,
+}
+
+impl SlabFsCore {
+    pub async fn open(
+        store: Arc<dyn ObjectStore>,
+        db_path: &str,
+        slab_cfg: SlabConfig,
+        cache: Option<Arc<dyn SyncChunkCache>>,
+    ) -> Result<Self> {
+        let mut slabs = SlabStore::new(store.clone(), slab_cfg);
+        if let Some(c) = cache {
+            slabs = slabs.with_cache(c);
+        }
+        let meta = MetaStore::open(db_path, store).await?;
+        Ok(Self {
+            slabs,
+            meta,
+            chunk_index: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub async fn flush(&self) -> Result<()> {
+        self.slabs.flush().await?;
+        self.meta.flush().await?;
+        Ok(())
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.slabs.flush().await?;
+        self.meta.close().await?;
+        Ok(())
+    }
+
+    pub fn slab_stats(&self) -> SlabStatsSnapshot {
+        self.slabs.stats()
+    }
+
+    pub async fn resolve_path(&self, path: &str) -> MetaResult<InodeAttr> {
+        let mut cur = self.meta.getattr(ROOT_INO).await?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            if cur.kind != InodeKind::Dir {
+                return Err(MetaError::NotADirectory);
+            }
+            cur = self.meta.lookup(cur.ino, seg).await?;
+        }
+        Ok(cur)
+    }
+
+    pub async fn mkdir_p(&self, path: &str, mode: u32) -> MetaResult<InodeAttr> {
+        let mut cur = self.meta.getattr(ROOT_INO).await?;
+        let mut built = String::new();
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            built.push('/');
+            built.push_str(seg);
+            match self.meta.lookup(cur.ino, seg).await {
+                Ok(existing) => {
+                    if existing.kind != InodeKind::Dir {
+                        return Err(MetaError::NotADirectory);
+                    }
+                    cur = existing;
+                }
+                Err(MetaError::NotFound) => {
+                    cur = self.meta.mkdir(cur.ino, seg, mode, &built).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(cur)
+    }
+
+    /// Write an entire file at `path` (creating it if needed, overwriting if present).
+    pub async fn write_file_path(&self, path: &str, data: &[u8]) -> MetaResult<InodeAttr> {
+        let (parents, leaf) =
+            split_parent_leaf(path).map_err(|e| MetaError::Invalid(e.to_string()))?;
+        let mut parent_ino = ROOT_INO;
+        for seg in parents {
+            let child = self.meta.lookup(parent_ino, seg).await?;
+            if child.kind != InodeKind::Dir {
+                return Err(MetaError::NotADirectory);
+            }
+            parent_ino = child.ino;
+        }
+        let attr = match self.meta.lookup(parent_ino, leaf).await {
+            Ok(existing) => existing,
+            Err(MetaError::NotFound) => self.meta.create_file(parent_ino, leaf, 0o644).await?,
+            Err(e) => return Err(e),
+        };
+        self.write_inode(attr.ino, 0, data, true, path).await
+    }
+
+    /// Write `data` into `ino` at `offset`. If `replace_all` is true, replaces
+    /// the entire file contents; otherwise performs POSIX random-offset overwrite
+    /// via extent splicing (preserving untouched extents without rewriting slabs).
+    pub async fn write_inode(
+        &self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+        replace_all: bool,
+        path_hint: &str,
+    ) -> MetaResult<InodeAttr> {
+        let existing = self.meta.getattr(ino).await?;
+        if existing.kind != InodeKind::File {
+            return Err(MetaError::IsADirectory);
+        }
+
+        let known_snapshot = self.chunk_index.read().await;
+        let (new_extents, new_chunks, slice_hash) = self
+            .slabs
+            .ingest_bytes(data, offset, |h| known_snapshot.contains_key(h))
+            .await
+            .map_err(MetaError::Other)?;
+        drop(known_snapshot);
+
+        if !new_chunks.is_empty() {
+            let mut idx = self.chunk_index.write().await;
+            for (h, loc) in &new_chunks {
+                idx.insert(*h, loc.clone());
+            }
+        }
+
+        let (final_extents, final_size, content_hash) = if replace_all {
+            (new_extents, data.len() as u64, slice_hash)
+        } else {
+            let write_end = offset + data.len() as u64;
+            let spliced = splice_extents(&existing.extents, offset, write_end, &new_extents);
+            let new_size = existing.size.max(write_end);
+            // Compute composite content hash over extent hashes + size for fast change detection
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&new_size.to_le_bytes());
+            for e in &spliced {
+                hasher.update(&e.file_offset.to_le_bytes());
+                hasher.update(&e.chunk_offset.to_le_bytes());
+                hasher.update(&e.len.to_le_bytes());
+                hasher.update(&e.chunk_hash);
+            }
+            (spliced, new_size, *hasher.finalize().as_bytes())
+        };
+
+        self.meta
+            .put_chunks_and_update_file(
+                ino,
+                final_size,
+                content_hash,
+                final_extents,
+                &new_chunks,
+                path_hint,
+            )
+            .await
+    }
+
+    pub async fn truncate_inode(
+        &self,
+        ino: u64,
+        new_size: u64,
+        path_hint: &str,
+    ) -> MetaResult<InodeAttr> {
+        let existing = self.meta.getattr(ino).await?;
+        if existing.kind != InodeKind::File {
+            return Err(MetaError::IsADirectory);
+        }
+        let mut trimmed = Vec::new();
+        for ext in &existing.extents {
+            if ext.file_offset >= new_size {
+                continue;
+            }
+            let max_len = (new_size - ext.file_offset).min(ext.len as u64) as u32;
+            if max_len > 0 {
+                let mut e = ext.clone();
+                e.len = max_len;
+                trimmed.push(e);
+            }
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&new_size.to_le_bytes());
+        for e in &trimmed {
+            hasher.update(&e.chunk_hash);
+            hasher.update(&e.len.to_le_bytes());
+        }
+        self.meta
+            .put_chunks_and_update_file(
+                ino,
+                new_size,
+                *hasher.finalize().as_bytes(),
+                trimmed,
+                &[],
+                path_hint,
+            )
+            .await
+    }
+
+    pub async fn read_inode(&self, ino: u64, offset: u64, len: usize) -> MetaResult<Vec<u8>> {
+        let attr = self.meta.getattr(ino).await?;
+        if attr.kind != InodeKind::File {
+            return Err(MetaError::IsADirectory);
+        }
+
+        // Pre-populate any missing chunk locations from SlateDB (e.g. after restart)
+        let mut missing = Vec::new();
+        {
+            let idx = self.chunk_index.read().await;
+            for ext in &attr.extents {
+                if !idx.contains_key(&ext.chunk_hash) {
+                    missing.push(ext.chunk_hash);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let mut idx = self.chunk_index.write().await;
+            for h in missing {
+                if !idx.contains_key(&h) {
+                    if let Some(loc) = self
+                        .meta
+                        .get_chunk_location(&h)
+                        .await
+                        .map_err(MetaError::Other)?
+                    {
+                        idx.insert(h, loc);
+                    }
+                }
+            }
+        }
+
+        let idx = self.chunk_index.read().await;
+        self.slabs
+            .read_extents(&attr.extents, attr.size, offset, len, |h| {
+                idx.get(h)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing chunk location for {}", hex_prefix(h)))
+            })
+            .await
+            .map_err(MetaError::Other)
+    }
+
+    pub async fn read_file_path(&self, path: &str) -> MetaResult<Vec<u8>> {
+        let attr = self.resolve_path(path).await?;
+        self.read_inode(attr.ino, 0, attr.size as usize).await
+    }
+
+    pub async fn readdir_path(&self, path: &str) -> MetaResult<Vec<DirEntry>> {
+        let attr = self.resolve_path(path).await?;
+        self.meta.readdir(attr.ino).await
+    }
+
+    pub async fn tail_wal(&self, after_seq: u64, limit: usize) -> Result<Vec<MutationEvent>> {
+        self.meta.read_wal_since(after_seq, limit).await
+    }
+}
+
+/// Splice newly written extents `[write_start, write_end)` over `existing`,
+/// trimming or splitting any overlapped old extents and sorting by `file_offset`.
+pub fn splice_extents(
+    existing: &[FileExtent],
+    write_start: u64,
+    write_end: u64,
+    replacement: &[FileExtent],
+) -> Vec<FileExtent> {
+    let mut out = Vec::with_capacity(existing.len() + replacement.len() + 2);
+    for ext in existing {
+        let s = ext.file_offset;
+        let e = ext.file_offset + ext.len as u64;
+        if e <= write_start || s >= write_end {
+            out.push(ext.clone());
+            continue;
+        }
+        // Left surviving piece
+        if s < write_start {
+            let mut left = ext.clone();
+            left.len = (write_start - s) as u32;
+            out.push(left);
+        }
+        // Right surviving piece
+        if e > write_end {
+            let shift = (write_end - s) as u32;
+            let mut right = ext.clone();
+            right.file_offset = write_end;
+            right.chunk_offset += shift;
+            right.len = (e - write_end) as u32;
+            out.push(right);
+        }
+    }
+    out.extend(replacement.iter().cloned());
+    out.sort_by_key(|e| e.file_offset);
+    out
+}
+
+fn hex_prefix(h: &ChunkHash) -> String {
+    h[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
