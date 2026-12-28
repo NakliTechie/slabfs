@@ -17,11 +17,15 @@ object_store = { version = "0.14.3", features = ["aws", "gcp"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 slatedb = "0.18.1"
+tantivy = "0.27.0"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1.50", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tree-sitter = "0.27.3"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-rust = "0.24.2"
 zstd = "0.14"
 
 [dev-dependencies]
-tempfile = "3"

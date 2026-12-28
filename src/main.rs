@@ -8,6 +8,7 @@ use object_store::local::LocalFileSystem;
 use slabfs::cache::HybridChunkCache;
 use slabfs::fs_core::SlabFsCore;
 use slabfs::nfs::SlabNfs;
+use slabfs::search::HybridSearchEngine;
 use slabfs::slab::SlabConfig;
 
 #[derive(Parser)]
@@ -29,18 +30,34 @@ enum Command {
     Manifest,
     /// Serve a slabfs object store over NFSv3 (native mount on macOS and Linux)
     Mount {
-        /// Local object-store directory (e.g. /tmp/slabfs-bucket)
         #[arg(long)]
         store_dir: PathBuf,
-        /// Optional NVMe L2 chunk cache directory
         #[arg(long)]
         cache_dir: Option<PathBuf>,
-        /// RAM L1 cache budget in MiB
         #[arg(long, default_value_t = 64)]
         ram_cache_mb: usize,
-        /// TCP port for NFSv3 listener
         #[arg(long, default_value_t = 12049)]
         port: u16,
+    },
+    /// Sync WAL mutations and run a hybrid BM25 + AST vector (RRF) query
+    Search {
+        #[arg(long)]
+        store_dir: PathBuf,
+        #[arg(long)]
+        index_dir: PathBuf,
+        #[arg(long)]
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        top_k: usize,
+    },
+    /// Run reproducible small-file storm and concurrent hybrid search benchmarks
+    Bench {
+        /// Number of simulated npm packages (3 files per package)
+        #[arg(long, default_value_t = 300)]
+        packages: usize,
+        /// Optional JSON report output path
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -50,7 +67,7 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Command::Info => {
             println!(
-                "slabfs {} (FastCDC+BLAKE3 slabs · SlateDB conditional-write metadata · Hybrid RAM/NVMe cache · NFSv3)",
+                "slabfs {} (FastCDC+BLAKE3 slabs · SlateDB conditional-write metadata · Hybrid RAM/NVMe cache · NFSv3 · Tantivy+tree-sitter RRF)",
                 slabfs::VERSION
             );
         }
@@ -79,6 +96,31 @@ async fn main() -> Result<()> {
                 "slabfs NFSv3 listening on {bind_addr}\nMount on macOS: mount_nfs -o nolocks,vers=3,tcp,port={port},mountport={port} 127.0.0.1:/ /tmp/slabfs-mnt"
             );
             listener.handle_forever().await?;
+        }
+        Command::Search {
+            store_dir,
+            index_dir,
+            query,
+            top_k,
+        } => {
+            let store = Arc::new(LocalFileSystem::new_with_prefix(&store_dir)?);
+            let fs = SlabFsCore::open(store, "meta", SlabConfig::default(), None).await?;
+            let engine = HybridSearchEngine::open_in_dir(&index_dir)?;
+            while engine.sync_wal_once(&fs, 500).await? > 0 {}
+            let hits = engine.search_hybrid(&query, top_k)?;
+            println!("{}", serde_json::to_string_pretty(&hits)?);
+            fs.close().await?;
+        }
+        Command::Bench { packages, out } => {
+            let report = slabfs::bench::run_full_benchmark(packages).await?;
+            let json = serde_json::to_string_pretty(&report)?;
+            if let Some(p) = out {
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&p, format!("{json}\n"))?;
+            }
+            println!("{json}");
         }
     }
     Ok(())
