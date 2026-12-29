@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" viewBox="0 0 960 420" role="img" aria-label="slabfs benchmark results: 900 to 1 object PUTs, 0.69 ms warm read, and 16-writer LSVD group commit">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+    .sub { font-size: 12px; fill: #475569; }
+    .label { font-size: 12px; font-weight: 600; fill: #0f172a; }
+    .val { font-size: 12px; font-weight: 700; fill: #0f172a; }
+    .val-accent { font-size: 12px; font-weight: 700; fill: #0f766e; }
+    .kpi { font-size: 24px; font-weight: 800; fill: #0f766e; }
+    .kpi-label { font-size: 11px; fill: #475569; }
+  </style>
+  <rect width="960" height="420" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="title">slabfs release benchmark (Apple Silicon, 900 npm files + 120 Rust files + LSVD NVMe log)</text>
+  <text x="28" y="53" class="sub">Generated from marketing/bench-results.json via scripts/render_results_chart.py</text>
+
+  <!-- Top KPI strip -->
+  <rect x="28" y="70" width="212" height="68" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="44" y="102" class="kpi">900 → 1 PUT</text>
+  <text x="44" y="122" class="kpi-label">900× fewer object-store PUTs</text>
+
+  <rect x="256" y="70" width="212" height="68" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="272" y="102" class="kpi">12.75×</text>
+  <text x="272" y="122" class="kpi-label">799,970 B → 62,738 B (FastCDC+zstd)</text>
+
+  <rect x="484" y="70" width="212" height="68" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="500" y="102" class="kpi">0.046 ms</text>
+  <text x="500" y="122" class="kpi-label">RRF search p95 (900 deps skipped)</text>
+
+  <rect x="712" y="70" width="220" height="68" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="728" y="102" class="kpi">235,134/s</text>
+  <text x="728" y="122" class="kpi-label">LSVD 4 KiB random R/W (NVMe log)</text>
+
+  <!-- Left chart: Warm Read Latency (lower is better) -->
+  <rect x="28" y="156" width="444" height="236" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="46" y="184" class="title">Warm read of 900 files (ms, lower is better)</text>
+  <text x="46" y="202" class="sub">Coherent dentry/inode cache + L1/L2 chunk cache</text>
+
+  <text x="46" y="238" class="label">naive 1:1 object store</text>
+  <rect x="46" y="246" width="310.0" height="22" rx="4" fill="#94a3b8"/>
+  <text x="364.0" y="261" class="val">30.32 ms</text>
+
+  <text x="46" y="294" class="label">local NVMe (std::fs)</text>
+  <rect x="46" y="302" width="100.5" height="22" rx="4" fill="#334155"/>
+  <text x="154.5" y="317" class="val">9.83 ms</text>
+
+  <text x="46" y="350" class="label">slabfs (cached meta + L1/L2)</text>
+  <rect x="46" y="358" width="6.1" height="22" rx="4" fill="#0f766e"/>
+  <text x="60.1" y="373" class="val-accent">0.6 ms</text>
+
+  <!-- Right chart: LSVD Durable Synced Writes (higher is better) -->
+  <rect x="488" y="156" width="444" height="236" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="506" y="184" class="title">LSVD durable synced writes (writes/s, higher is better)</text>
+  <text x="506" y="202" class="sub">128 concurrent durable writes coalesced into 9 group commits</text>
+
+  <text x="506" y="246" class="label">1 writer (object-store RTT bound)</text>
+  <rect x="506" y="254" width="32.1" height="26" rx="4" fill="#334155"/>
+  <text x="546.1" y="272" class="val">200.1/s</text>
+
+  <text x="506" y="312" class="label">16 concurrent writers (group commit)</text>
+  <rect x="506" y="320" width="310.0" height="26" rx="4" fill="#0f766e"/>
+  <text x="824.0" y="338" class="val-accent">1929.8/s</text>
+
+  <rect x="506" y="362" width="408" height="20" rx="4" fill="#ccfbf1"/>
+  <text x="514" y="376" class="val-accent">Cold seq read: 906.7 MiB/s  ·  DB RMW: 83,740/s</text>
+</svg>

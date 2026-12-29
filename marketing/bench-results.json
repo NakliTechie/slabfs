@@ -1,0 +1,58 @@
+{
+  "build_profile": "release",
+  "storm": [
+    {
+      "label": "local_nvme (std::fs)",
+      "files": 900,
+      "write_ms": 57.23,
+      "files_per_sec": 15724.7,
+      "warm_read_ms": 9.83,
+      "object_puts": 900,
+      "raw_bytes": 799970,
+      "stored_bytes": 799970,
+      "space_reduction_x": 1.0
+    },
+    {
+      "label": "naive_1to1_object_store",
+      "files": 900,
+      "write_ms": 109.56,
+      "files_per_sec": 8214.6,
+      "warm_read_ms": 30.32,
+      "object_puts": 900,
+      "raw_bytes": 799970,
+      "stored_bytes": 799970,
+      "space_reduction_x": 1.0
+    },
+    {
+      "label": "slabfs (FastCDC+SlateDB+HybridCache)",
+      "files": 900,
+      "write_ms": 111.1,
+      "files_per_sec": 8100.5,
+      "warm_read_ms": 0.6,
+      "object_puts": 1,
+      "raw_bytes": 799970,
+      "stored_bytes": 62738,
+      "space_reduction_x": 12.75
+    }
+  ],
+  "search": {
+    "workspace_source_files": 120,
+    "excluded_dep_files": 900,
+    "wal_sync_ms": 128.61,
+    "queries": 50,
+    "query_p50_ms": 0.035,
+    "query_p95_ms": 0.046,
+    "ast_chunks": 240,
+    "embedding_dedup_hits": 0
+  },
+  "lsvd": {
+    "random_rw_ops": 2000,
+    "random_rw_iops": 235133.9,
+    "db_txns": 400,
+    "db_tps": 83739.7,
+    "synced_1_writer_per_sec": 200.1,
+    "synced_16_writers_per_sec": 1929.8,
+    "group_commits_16w": 9,
+    "cold_seq_read_mib_s": 906.7
+  }
+}
