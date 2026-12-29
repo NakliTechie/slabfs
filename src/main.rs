@@ -115,7 +115,7 @@ async fn main() -> Result<()> {
             let bind_addr = format!("127.0.0.1:{port}");
             let listener = NFSTcpListener::bind(&bind_addr, nfs).await?;
             println!(
-                "slabfs NFSv3 listening on {bind_addr}\nMount on macOS: mount_nfs -o nolocks,vers=3,tcp,port={port},mountport={port} 127.0.0.1:/ /tmp/slabfs-mnt"
+                "slabfs NFSv3 listening on {bind_addr}\nMount on macOS: mount_nfs -o nolocks,vers=3,tcp,nordirplus,rsize=131072,actimeo=120,port={port},mountport={port} 127.0.0.1:/ /tmp/slabfs-mnt"
             );
             listener.handle_forever().await?;
         }

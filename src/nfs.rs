@@ -17,12 +17,41 @@ use crate::meta::{InodeAttr, InodeKind, MetaError, ROOT_INO};
 
 pub struct SlabNfs {
     fs: Arc<SlabFsCore>,
+    default_uid: u32,
+    default_gid: u32,
 }
 
 impl SlabNfs {
     pub fn new(fs: Arc<SlabFsCore>) -> Self {
-        Self { fs }
+        let (default_uid, default_gid) = current_user_ids();
+        Self {
+            fs,
+            default_uid,
+            default_gid,
+        }
     }
+
+    fn fattr(&self, a: &InodeAttr) -> fattr3 {
+        let uid = if a.uid == 0 { self.default_uid } else { a.uid };
+        let gid = if a.gid == 0 { self.default_gid } else { a.gid };
+        to_fattr3(a, uid, gid)
+    }
+}
+
+#[cfg(unix)]
+fn current_user_ids() -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(home) = std::env::var_os("HOME")
+        && let Ok(meta) = std::fs::metadata(home)
+    {
+        return (meta.uid(), meta.gid());
+    }
+    (0, 0)
+}
+
+#[cfg(not(unix))]
+fn current_user_ids() -> (u32, u32) {
+    (0, 0)
 }
 
 fn map_err(e: MetaError) -> nfsstat3 {
@@ -44,7 +73,7 @@ fn to_nfstime(ns: u64) -> nfstime3 {
     }
 }
 
-fn to_fattr3(a: &InodeAttr) -> fattr3 {
+fn to_fattr3(a: &InodeAttr, uid: u32, gid: u32) -> fattr3 {
     let ftype = match a.kind {
         InodeKind::File => ftype3::NF3REG,
         InodeKind::Dir => ftype3::NF3DIR,
@@ -54,8 +83,8 @@ fn to_fattr3(a: &InodeAttr) -> fattr3 {
         ftype,
         mode: a.mode,
         nlink: a.nlink,
-        uid: a.uid,
-        gid: a.gid,
+        uid,
+        gid,
         size: a.size,
         used: a.size,
         rdev: specdata3::default(),
@@ -83,7 +112,7 @@ impl NFSFileSystem for SlabNfs {
 
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
         let name = utf8_lossy(filename);
-        if name == "." {
+        if name == "." || (name == ".." && dirid == ROOT_INO) {
             return Ok(dirid);
         }
         let attr = self.fs.meta.lookup(dirid, &name).await.map_err(map_err)?;
@@ -92,7 +121,7 @@ impl NFSFileSystem for SlabNfs {
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
         let attr = self.fs.meta.getattr(id).await.map_err(map_err)?;
-        Ok(to_fattr3(&attr))
+        Ok(self.fattr(&attr))
     }
 
     async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
@@ -107,7 +136,7 @@ impl NFSFileSystem for SlabNfs {
                 .map_err(map_err)?;
         }
         let attr = self.fs.meta.getattr(id).await.map_err(map_err)?;
-        Ok(to_fattr3(&attr))
+        Ok(self.fattr(&attr))
     }
 
     async fn read(&self, id: fileid3, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
@@ -128,7 +157,7 @@ impl NFSFileSystem for SlabNfs {
             .write_inode(id, offset, data, false, &hint)
             .await
             .map_err(map_err)?;
-        Ok(to_fattr3(&attr))
+        Ok(self.fattr(&attr))
     }
 
     async fn create(
@@ -152,7 +181,7 @@ impl NFSFileSystem for SlabNfs {
                 .map_err(map_err)?,
             Err(e) => return Err(map_err(e)),
         };
-        Ok((created.ino, to_fattr3(&created)))
+        Ok((created.ino, self.fattr(&created)))
     }
 
     async fn create_exclusive(
@@ -183,7 +212,7 @@ impl NFSFileSystem for SlabNfs {
             .mkdir(dirid, &name, 0o755, &hint)
             .await
             .map_err(map_err)?;
-        Ok((created.ino, to_fattr3(&created)))
+        Ok((created.ino, self.fattr(&created)))
     }
 
     async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
@@ -247,7 +276,7 @@ impl NFSFileSystem for SlabNfs {
                 out.push(NfsDirEntry {
                     fileid: e.ino,
                     name: e.name.as_bytes().to_vec().into(),
-                    attr: to_fattr3(&a),
+                    attr: self.fattr(&a),
                 });
             }
         }
@@ -270,7 +299,7 @@ impl NFSFileSystem for SlabNfs {
             .symlink(dirid, &name, &target)
             .await
             .map_err(map_err)?;
-        Ok((created.ino, to_fattr3(&created)))
+        Ok((created.ino, self.fattr(&created)))
     }
 
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
