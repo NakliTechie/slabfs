@@ -176,3 +176,37 @@ fn open_object_store_parses_local_and_cloud_urls() {
     assert!(slabfs::fs_core::open_object_store("s3://", None, false).is_err());
     assert!(slabfs::fs_core::open_object_store("", None, false).is_err());
 }
+
+#[tokio::test]
+#[ignore = "requires live S3-compatible endpoint via SLABFS_TEST_S3_URL"]
+async fn live_s3_roundtrip_slabs_slatedb_and_reopen() {
+    let url = std::env::var("SLABFS_TEST_S3_URL").expect("set SLABFS_TEST_S3_URL");
+    let endpoint = std::env::var("SLABFS_TEST_S3_ENDPOINT").ok();
+    let allow_http = std::env::var("SLABFS_TEST_ALLOW_HTTP").ok().as_deref() == Some("1");
+
+    let store = slabfs::fs_core::open_object_store(&url, endpoint.as_deref(), allow_http)
+        .expect("open live S3 store");
+    {
+        let fs = SlabFsCore::open(store.clone(), "meta", SlabConfig::default(), None)
+            .await
+            .expect("open SlabFsCore on live S3");
+        fs.mkdir_p("/src", 0o755).await.unwrap();
+        fs.write_file_path(
+            "/src/engine.rs",
+            b"pub fn versity_s3_conditional_fence() -> &'static str { \"ok\" }\n",
+        )
+        .await
+        .unwrap();
+        fs.close().await.unwrap();
+    }
+
+    // Reopen fresh instance against the same live S3 bucket and verify persistence + range reads
+    let fs2 = SlabFsCore::open(store, "meta", SlabConfig::default(), None)
+        .await
+        .expect("reopen SlabFsCore on live S3");
+    let data = fs2.read_file_path("/src/engine.rs").await.unwrap();
+    assert!(std::str::from_utf8(&data).unwrap().contains("versity_s3_conditional_fence"));
+    let stats = fs2.slab_stats();
+    assert!(stats.range_reads >= 1, "expected S3 get_range read, stats={stats:?}");
+    fs2.close().await.unwrap();
+}
