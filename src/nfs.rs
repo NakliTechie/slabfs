@@ -23,10 +23,6 @@ impl SlabNfs {
     pub fn new(fs: Arc<SlabFsCore>) -> Self {
         Self { fs }
     }
-
-    pub fn core(&self) -> &Arc<SlabFsCore> {
-        &self.fs
-    }
 }
 
 fn map_err(e: MetaError) -> nfsstat3 {
@@ -71,8 +67,8 @@ fn to_fattr3(a: &InodeAttr) -> fattr3 {
     }
 }
 
-fn name_str(name: &filename3) -> String {
-    String::from_utf8_lossy(name.as_ref()).to_string()
+fn utf8_lossy(bytes: impl AsRef<[u8]>) -> String {
+    String::from_utf8_lossy(bytes.as_ref()).to_string()
 }
 
 #[async_trait]
@@ -86,7 +82,7 @@ impl NFSFileSystem for SlabNfs {
     }
 
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
-        let name = name_str(filename);
+        let name = utf8_lossy(filename);
         if name == "." {
             return Ok(dirid);
         }
@@ -141,7 +137,7 @@ impl NFSFileSystem for SlabNfs {
         filename: &filename3,
         attr: sattr3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
-        let name = name_str(filename);
+        let name = utf8_lossy(filename);
         let mode = match attr.mode {
             set_mode3::mode(m) => m,
             set_mode3::Void => 0o644,
@@ -164,7 +160,7 @@ impl NFSFileSystem for SlabNfs {
         dirid: fileid3,
         filename: &filename3,
     ) -> Result<fileid3, nfsstat3> {
-        let name = name_str(filename);
+        let name = utf8_lossy(filename);
         let created = self
             .fs
             .meta
@@ -179,7 +175,7 @@ impl NFSFileSystem for SlabNfs {
         dirid: fileid3,
         dirname: &filename3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
-        let name = name_str(dirname);
+        let name = utf8_lossy(dirname);
         let hint = format!("ino:{dirid}/{name}");
         let created = self
             .fs
@@ -191,7 +187,7 @@ impl NFSFileSystem for SlabNfs {
     }
 
     async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
-        let name = name_str(filename);
+        let name = utf8_lossy(filename);
         let child = self.fs.meta.lookup(dirid, &name).await.map_err(map_err)?;
         let hint = format!("ino:{dirid}/{name}");
         if child.kind == InodeKind::Dir {
@@ -216,8 +212,8 @@ impl NFSFileSystem for SlabNfs {
         to_dirid: fileid3,
         to_filename: &filename3,
     ) -> Result<(), nfsstat3> {
-        let from = name_str(from_filename);
-        let to = name_str(to_filename);
+        let from = utf8_lossy(from_filename);
+        let to = utf8_lossy(to_filename);
         let hint = format!("ino:{to_dirid}/{to}");
         self.fs
             .meta
@@ -266,8 +262,8 @@ impl NFSFileSystem for SlabNfs {
         symlink: &nfspath3,
         _attr: &sattr3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
-        let name = name_str(linkname);
-        let target = String::from_utf8_lossy(symlink.as_ref()).to_string();
+        let name = utf8_lossy(linkname);
+        let target = utf8_lossy(symlink);
         let created = self
             .fs
             .meta

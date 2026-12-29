@@ -3,7 +3,7 @@
 //! Zero external database: `SlateDB` uses object-store conditional writes
 //! (`If-None-Match`) for lock-free writer fencing and atomic manifest updates.
 //! Every committed file/directory mutation appends a `MutationEvent` to `wal:<seq>`
-//! so downstream search indexing (Batch C) tails mutations asynchronously without
+//! so downstream search indexing tails mutations asynchronously without
 //! blocking foreground writes.
 
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use slatedb::{Db, WriteBatch};
@@ -87,6 +87,18 @@ pub enum MetaError {
     Invalid(String),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+impl From<slatedb::Error> for MetaError {
+    fn from(e: slatedb::Error) -> Self {
+        Self::Other(e.into())
+    }
+}
+
+impl From<serde_json::Error> for MetaError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Other(e.into())
+    }
 }
 
 pub type MetaResult<T> = std::result::Result<T, MetaError>;
@@ -181,11 +193,7 @@ impl MetaStore {
     }
 
     async fn write_batch_fast(&self, batch: WriteBatch) -> MetaResult<()> {
-        let _handle = self
-            .db
-            .write(batch)
-            .await
-            .map_err(|e| MetaError::Other(e.into()))?;
+        let _handle = self.db.write(batch).await?;
         Ok(())
     }
 
@@ -241,14 +249,8 @@ impl MetaStore {
         if let Some(hit) = self.inode_cache.read().unwrap().get(&ino).cloned() {
             return Ok(hit);
         }
-        let raw = self
-            .db
-            .get(key_inode(ino))
-            .await
-            .map_err(|e| MetaError::Other(e.into()))?
-            .ok_or(MetaError::NotFound)?;
-        let attr: InodeAttr =
-            serde_json::from_slice(&raw).map_err(|e| MetaError::Other(e.into()))?;
+        let raw = self.db.get(key_inode(ino)).await?.ok_or(MetaError::NotFound)?;
+        let attr: InodeAttr = serde_json::from_slice(&raw)?;
         self.inode_cache.write().unwrap().insert(ino, attr.clone());
         Ok(attr)
     }
@@ -267,8 +269,7 @@ impl MetaStore {
         let raw = self
             .db
             .get(key_dentry(parent, name))
-            .await
-            .map_err(|e| MetaError::Other(e.into()))?
+            .await?
             .ok_or(MetaError::NotFound)?;
         if raw.len() != 8 {
             return Err(MetaError::Other(anyhow::anyhow!("corrupt dentry value")));
@@ -287,13 +288,9 @@ impl MetaStore {
             return Err(MetaError::NotADirectory);
         }
         let (start, end) = key_dentry_prefix(dir_ino);
-        let mut iter = self
-            .db
-            .scan(start.clone()..end)
-            .await
-            .map_err(|e| MetaError::Other(e.into()))?;
+        let mut iter = self.db.scan(start.clone()..end).await?;
         let mut entries = Vec::new();
-        while let Some(kv) = iter.next().await.map_err(|e| MetaError::Other(e.into()))? {
+        while let Some(kv) = iter.next().await? {
             let name = String::from_utf8_lossy(&kv.key[start.len()..]).to_string();
             let ino = u64::from_be_bytes(kv.value.as_ref().try_into().map_err(|_| {
                 MetaError::Other(anyhow::anyhow!("corrupt dentry ino"))
@@ -309,191 +306,118 @@ impl MetaStore {
         Ok(entries)
     }
 
-    pub async fn mkdir(&self, parent: u64, name: &str, mode: u32, path_hint: &str) -> MetaResult<InodeAttr> {
+    async fn create_entry(
+        &self,
+        parent: u64,
+        name: &str,
+        mut attr: InodeAttr,
+        wal_mkdir_path: Option<&str>,
+    ) -> MetaResult<InodeAttr> {
         let mut p_attr = self.getattr(parent).await?;
         if p_attr.kind != InodeKind::Dir {
             return Err(MetaError::NotADirectory);
         }
-        if self
-            .db
-            .get(key_dentry(parent, name))
-            .await
-            .map_err(|e| MetaError::Other(e.into()))?
-            .is_some()
-        {
+        if self.db.get(key_dentry(parent, name)).await?.is_some() {
             return Err(MetaError::AlreadyExists);
         }
         let ino = self.alloc_ino();
         let t = now_ns();
+        attr.ino = ino;
+        attr.atime_ns = t;
+        attr.mtime_ns = t;
+        attr.ctime_ns = t;
+        if attr.kind == InodeKind::Dir {
+            p_attr.nlink = p_attr.nlink.saturating_add(1);
+        }
+        p_attr.mtime_ns = t;
+        p_attr.ctime_ns = t;
+
+        let mut batch = WriteBatch::new();
+        batch.put(key_inode(ino), serde_json::to_vec(&attr)?);
+        batch.put(key_inode(parent), serde_json::to_vec(&p_attr)?);
+        batch.put(key_dentry(parent, name), ino.to_be_bytes());
+        batch.put(KEY_NEXT_INO, self.next_ino.load(Ordering::SeqCst).to_be_bytes());
+        if let Some(path_hint) = wal_mkdir_path {
+            let seq = self.alloc_wal_seq();
+            let ev = MutationEvent {
+                seq,
+                ts_ns: t,
+                kind: MutationKind::Mkdir,
+                ino,
+                path: path_hint.to_string(),
+                content_hash: None,
+                size: 0,
+            };
+            Self::push_wal(&mut batch, seq, &ev)?;
+        }
+        self.write_batch_fast(batch).await?;
+        {
+            let mut ic = self.inode_cache.write().unwrap();
+            ic.insert(ino, attr.clone());
+            ic.insert(parent, p_attr);
+        }
+        self.dentry_cache
+            .write()
+            .unwrap()
+            .insert((parent, name.to_string()), ino);
+        Ok(attr)
+    }
+
+    pub async fn mkdir(&self, parent: u64, name: &str, mode: u32, path_hint: &str) -> MetaResult<InodeAttr> {
         let attr = InodeAttr {
-            ino,
+            ino: 0,
             kind: InodeKind::Dir,
             size: 0,
             mode: mode & 0o7777,
             nlink: 2,
             uid: 0,
             gid: 0,
-            atime_ns: t,
-            mtime_ns: t,
-            ctime_ns: t,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
             content_hash: None,
             extents: Vec::new(),
             symlink_target: None,
         };
-        p_attr.nlink = p_attr.nlink.saturating_add(1);
-        p_attr.mtime_ns = t;
-        p_attr.ctime_ns = t;
-
-        let seq = self.alloc_wal_seq();
-        let ev = MutationEvent {
-            seq,
-            ts_ns: t,
-            kind: MutationKind::Mkdir,
-            ino,
-            path: path_hint.to_string(),
-            content_hash: None,
-            size: 0,
-        };
-
-        let mut batch = WriteBatch::new();
-        batch.put(
-            key_inode(ino),
-            serde_json::to_vec(&attr).map_err(|e| MetaError::Other(e.into()))?,
-        );
-        batch.put(
-            key_inode(parent),
-            serde_json::to_vec(&p_attr).map_err(|e| MetaError::Other(e.into()))?,
-        );
-        batch.put(key_dentry(parent, name), ino.to_be_bytes());
-        batch.put(KEY_NEXT_INO, self.next_ino.load(Ordering::SeqCst).to_be_bytes());
-        Self::push_wal(&mut batch, seq, &ev)?;
-        self.write_batch_fast(batch).await?;
-        {
-            let mut ic = self.inode_cache.write().unwrap();
-            ic.insert(ino, attr.clone());
-            ic.insert(parent, p_attr);
-        }
-        self.dentry_cache
-            .write()
-            .unwrap()
-            .insert((parent, name.to_string()), ino);
-        Ok(attr)
+        self.create_entry(parent, name, attr, Some(path_hint)).await
     }
 
     pub async fn create_file(&self, parent: u64, name: &str, mode: u32) -> MetaResult<InodeAttr> {
-        let mut p_attr = self.getattr(parent).await?;
-        if p_attr.kind != InodeKind::Dir {
-            return Err(MetaError::NotADirectory);
-        }
-        if self
-            .db
-            .get(key_dentry(parent, name))
-            .await
-            .map_err(|e| MetaError::Other(e.into()))?
-            .is_some()
-        {
-            return Err(MetaError::AlreadyExists);
-        }
-        let ino = self.alloc_ino();
-        let t = now_ns();
         let attr = InodeAttr {
-            ino,
+            ino: 0,
             kind: InodeKind::File,
             size: 0,
             mode: mode & 0o7777,
             nlink: 1,
             uid: 0,
             gid: 0,
-            atime_ns: t,
-            mtime_ns: t,
-            ctime_ns: t,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
             content_hash: Some(*blake3::hash(b"").as_bytes()),
             extents: Vec::new(),
             symlink_target: None,
         };
-        p_attr.mtime_ns = t;
-        p_attr.ctime_ns = t;
-
-        let mut batch = WriteBatch::new();
-        batch.put(
-            key_inode(ino),
-            serde_json::to_vec(&attr).map_err(|e| MetaError::Other(e.into()))?,
-        );
-        batch.put(
-            key_inode(parent),
-            serde_json::to_vec(&p_attr).map_err(|e| MetaError::Other(e.into()))?,
-        );
-        batch.put(key_dentry(parent, name), ino.to_be_bytes());
-        batch.put(KEY_NEXT_INO, self.next_ino.load(Ordering::SeqCst).to_be_bytes());
-        self.write_batch_fast(batch).await?;
-        {
-            let mut ic = self.inode_cache.write().unwrap();
-            ic.insert(ino, attr.clone());
-            ic.insert(parent, p_attr);
-        }
-        self.dentry_cache
-            .write()
-            .unwrap()
-            .insert((parent, name.to_string()), ino);
-        Ok(attr)
+        self.create_entry(parent, name, attr, None).await
     }
 
     pub async fn symlink(&self, parent: u64, name: &str, target: &str) -> MetaResult<InodeAttr> {
-        let mut p_attr = self.getattr(parent).await?;
-        if p_attr.kind != InodeKind::Dir {
-            return Err(MetaError::NotADirectory);
-        }
-        if self
-            .db
-            .get(key_dentry(parent, name))
-            .await
-            .map_err(|e| MetaError::Other(e.into()))?
-            .is_some()
-        {
-            return Err(MetaError::AlreadyExists);
-        }
-        let ino = self.alloc_ino();
-        let t = now_ns();
         let attr = InodeAttr {
-            ino,
+            ino: 0,
             kind: InodeKind::Symlink,
             size: target.len() as u64,
             mode: 0o777,
             nlink: 1,
             uid: 0,
             gid: 0,
-            atime_ns: t,
-            mtime_ns: t,
-            ctime_ns: t,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
             content_hash: None,
             extents: Vec::new(),
             symlink_target: Some(target.to_string()),
         };
-        p_attr.mtime_ns = t;
-        p_attr.ctime_ns = t;
-
-        let mut batch = WriteBatch::new();
-        batch.put(
-            key_inode(ino),
-            serde_json::to_vec(&attr).map_err(|e| MetaError::Other(e.into()))?,
-        );
-        batch.put(
-            key_inode(parent),
-            serde_json::to_vec(&p_attr).map_err(|e| MetaError::Other(e.into()))?,
-        );
-        batch.put(key_dentry(parent, name), ino.to_be_bytes());
-        batch.put(KEY_NEXT_INO, self.next_ino.load(Ordering::SeqCst).to_be_bytes());
-        self.write_batch_fast(batch).await?;
-        {
-            let mut ic = self.inode_cache.write().unwrap();
-            ic.insert(ino, attr.clone());
-            ic.insert(parent, p_attr);
-        }
-        self.dentry_cache
-            .write()
-            .unwrap()
-            .insert((parent, name.to_string()), ino);
-        Ok(attr)
+        self.create_entry(parent, name, attr, None).await
     }
 
     pub async fn unlink(&self, parent: u64, name: &str, path_hint: &str) -> MetaResult<()> {
@@ -526,15 +450,9 @@ impl MetaStore {
             let mut updated = child;
             updated.nlink -= 1;
             updated.ctime_ns = t;
-            batch.put(
-                key_inode(updated.ino),
-                serde_json::to_vec(&updated).map_err(|e| MetaError::Other(e.into()))?,
-            );
+            batch.put(key_inode(updated.ino), serde_json::to_vec(&updated)?);
         }
-        batch.put(
-            key_inode(parent),
-            serde_json::to_vec(&p_attr).map_err(|e| MetaError::Other(e.into()))?,
-        );
+        batch.put(key_inode(parent), serde_json::to_vec(&p_attr)?);
         Self::push_wal(&mut batch, seq, &ev)?;
         self.write_batch_fast(batch).await?;
         self.dentry_cache
@@ -577,10 +495,7 @@ impl MetaStore {
         let mut batch = WriteBatch::new();
         batch.delete(key_dentry(parent, name));
         batch.delete(key_inode(child.ino));
-        batch.put(
-            key_inode(parent),
-            serde_json::to_vec(&p_attr).map_err(|e| MetaError::Other(e.into()))?,
-        );
+        batch.put(key_inode(parent), serde_json::to_vec(&p_attr)?);
         Self::push_wal(&mut batch, seq, &ev)?;
         self.write_batch_fast(batch).await?;
         self.dentry_cache
@@ -649,10 +564,7 @@ impl MetaStore {
 
         batch.delete(key_dentry(old_parent, old_name));
         batch.put(key_dentry(new_parent, new_name), src.ino.to_be_bytes());
-        batch.put(
-            key_inode(src.ino),
-            serde_json::to_vec(&updated_src).map_err(|e| MetaError::Other(e.into()))?,
-        );
+        batch.put(key_inode(src.ino), serde_json::to_vec(&updated_src)?);
         Self::push_wal(&mut batch, seq, &ev)?;
         self.write_batch_fast(batch).await?;
         {
@@ -703,15 +615,9 @@ impl MetaStore {
 
         let mut batch = WriteBatch::new();
         for (h, loc) in new_chunks {
-            batch.put(
-                key_chunk(h),
-                serde_json::to_vec(loc).map_err(|e| MetaError::Other(e.into()))?,
-            );
+            batch.put(key_chunk(h), serde_json::to_vec(loc)?);
         }
-        batch.put(
-            key_inode(ino),
-            serde_json::to_vec(&attr).map_err(|e| MetaError::Other(e.into()))?,
-        );
+        batch.put(key_inode(ino), serde_json::to_vec(&attr)?);
         Self::push_wal(&mut batch, seq, &ev)?;
         self.write_batch_fast(batch).await?;
         self.inode_cache.write().unwrap().insert(ino, attr.clone());
@@ -748,22 +654,9 @@ impl MetaStore {
         attr.mode = mode & 0o7777;
         attr.ctime_ns = now_ns();
         let mut batch = WriteBatch::new();
-        batch.put(
-            key_inode(ino),
-            serde_json::to_vec(&attr).map_err(|e| MetaError::Other(e.into()))?,
-        );
+        batch.put(key_inode(ino), serde_json::to_vec(&attr)?);
         self.write_batch_fast(batch).await?;
         self.inode_cache.write().unwrap().insert(ino, attr.clone());
         Ok(attr)
     }
-}
-
-/// Pure helper to resolve a path into `(parent_ino, leaf_name)` without touching slabs.
-pub fn split_parent_leaf(path: &str) -> Result<(Vec<&str>, &str)> {
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        bail!("path cannot be root");
-    }
-    let leaf = *parts.last().unwrap();
-    Ok((parts[..parts.len() - 1].to_vec(), leaf))
 }

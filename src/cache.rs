@@ -6,12 +6,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::slab::{ChunkHash, SyncChunkCache};
 
@@ -53,11 +55,11 @@ impl L1Inner {
         let sz = val.len();
         let mut evicted = 0u64;
         while self.bytes + sz > self.max_bytes && !self.order.is_empty() {
-            if let Some(old_k) = self.order.pop_front() {
-                if let Some(old_v) = self.entries.remove(&old_k) {
-                    self.bytes = self.bytes.saturating_sub(old_v.len());
-                    evicted += 1;
-                }
+            if let Some(old_k) = self.order.pop_front()
+                && let Some(old_v) = self.entries.remove(&old_k)
+            {
+                self.bytes = self.bytes.saturating_sub(old_v.len());
+                evicted += 1;
             }
         }
         if sz <= self.max_bytes {
@@ -109,7 +111,7 @@ impl HybridChunkCache {
 
     fn nvme_path(&self, hash: &ChunkHash) -> Option<PathBuf> {
         let dir = self.nvme_dir.as_ref()?;
-        let hex = hex_encode(hash);
+        let hex = blake3::Hash::from_bytes(*hash).to_hex();
         Some(dir.join(&hex[..2]).join(format!("{hex}.chk")))
     }
 
@@ -120,27 +122,44 @@ impl HybridChunkCache {
         if path.exists() {
             return;
         }
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if let Some(parent) = path.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            warn!(error = %e, path = %parent.display(), "failed to create NVMe cache dir");
+            return;
         }
         let tmp = path.with_extension("tmp");
-        if fs::write(&tmp, data).is_ok() && fs::rename(&tmp, &path).is_ok() {
-            self.nvme_writes.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = fs::write(&tmp, data) {
+            warn!(error = %e, path = %tmp.display(), "failed to write NVMe cache temp file");
+            return;
+        }
+        match fs::rename(&tmp, &path) {
+            Ok(()) => {
+                self.nvme_writes.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                warn!(error = %e, path = %path.display(), "failed to commit NVMe cache file");
+            }
         }
     }
 
     fn read_nvme(&self, hash: &ChunkHash) -> Option<Bytes> {
         let path = self.nvme_path(hash)?;
-        let raw = fs::read(&path).ok()?;
+        let raw = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return None,
+            Err(e) => {
+                warn!(error = %e, path = %path.display(), "NVMe cache read failed");
+                return None;
+            }
+        };
         if blake3::hash(&raw).as_bytes() != hash {
-            let _ = fs::remove_file(&path);
+            if let Err(e) = fs::remove_file(&path) {
+                warn!(error = %e, path = %path.display(), "failed to remove corrupt NVMe cache entry");
+            }
             return None;
         }
         Some(Bytes::from(raw))
-    }
-
-    pub fn nvme_dir(&self) -> Option<&Path> {
-        self.nvme_dir.as_deref()
     }
 }
 
@@ -220,13 +239,4 @@ impl WritebackStage {
     pub fn dirty_count(&self) -> usize {
         self.dirty.lock().unwrap().len()
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
 }

@@ -9,6 +9,7 @@
 //!   branches are never re-embedded.
 //! - Merges BM25 + cosine vector results via Reciprocal Rank Fusion (`RRF`).
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -21,9 +22,10 @@ use tantivy::query::QueryParser;
 use tantivy::schema::{Field, STORED, STRING, Schema, TEXT, TextFieldIndexing, TextOptions, Value};
 use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term, doc};
+use tracing::warn;
 
 use crate::fs_core::SlabFsCore;
-use crate::meta::MutationKind;
+use crate::meta::{MetaError, MutationKind};
 use crate::slab::ChunkHash;
 
 const VECTOR_DIM: usize = 128;
@@ -51,10 +53,10 @@ pub struct IndexerStatsSnapshot {
 }
 
 #[derive(Debug, Clone)]
-pub struct CodeChunk {
-    pub kind: String,
-    pub text: String,
-    pub hash: ChunkHash,
+struct CodeChunk {
+    kind: String,
+    text: String,
+    hash: ChunkHash,
 }
 
 /// Returns true if a workspace path belongs to generated/dependency trees that
@@ -78,7 +80,7 @@ pub fn is_excluded_path(path: &str) -> bool {
 
 /// Extract AST-aware code chunks via `tree-sitter` for `.rs` and `.js`/`.ts`,
 /// falling back to paragraph/line chunks for other text files.
-pub fn chunk_source_ast(path: &str, text: &str) -> Vec<CodeChunk> {
+fn chunk_source_ast(path: &str, text: &str) -> Vec<CodeChunk> {
     let ext = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -145,10 +147,12 @@ fn extract_ts_chunks(
     out: &mut Vec<CodeChunk>,
 ) {
     let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&lang).is_err() {
+    if let Err(e) = parser.set_language(&lang) {
+        warn!(error = %e, "tree-sitter set_language failed; falling back to block chunking");
         return;
     }
     let Some(tree) = parser.parse(source, None) else {
+        warn!("tree-sitter parse returned None; falling back to block chunking");
         return;
     };
     let bytes = source.as_bytes();
@@ -178,7 +182,7 @@ fn extract_ts_chunks(
 
 /// Deterministic, zero-API local embedding (signed feature hashing over
 /// identifier tokens + character trigrams, L2-normalized to `VECTOR_DIM`).
-pub fn embed_text_local(text: &str) -> [f32; VECTOR_DIM] {
+fn embed_text_local(text: &str) -> [f32; VECTOR_DIM] {
     let mut vec = [0.0f32; VECTOR_DIM];
     let lower = text.to_ascii_lowercase();
 
@@ -331,7 +335,7 @@ impl HybridSearchEngine {
             max_seq = max_seq.max(ev.seq);
             match ev.kind {
                 MutationKind::DeleteFile => {
-                    self.remove_inode(ev.ino)?;
+                    self.remove_inode(ev.ino);
                     self.files_deleted.fetch_add(1, Ordering::Relaxed);
                     dirty = true;
                 }
@@ -353,8 +357,13 @@ impl HybridSearchEngine {
                             continue;
                         }
                     }
-                    let Ok(bytes) = fs.read_inode(ev.ino, 0, ev.size as usize).await else {
-                        continue;
+                    let bytes = match fs.read_inode(ev.ino, 0, ev.size as usize).await {
+                        Ok(b) => b,
+                        Err(MetaError::NotFound | MetaError::IsADirectory) => continue,
+                        Err(e) => {
+                            warn!(ino = ev.ino, path = %ev.path, error = %e, "failed to read inode during WAL sync");
+                            continue;
+                        }
                     };
                     let Ok(text) = std::str::from_utf8(&bytes) else {
                         continue; // skip binary files
@@ -375,14 +384,13 @@ impl HybridSearchEngine {
         Ok(events.len())
     }
 
-    fn remove_inode(&self, ino: u64) -> Result<()> {
+    fn remove_inode(&self, ino: u64) {
         let ino_str = ino.to_string();
         let term = Term::from_field_text(self.f_ino, &ino_str);
         self.writer.lock().unwrap().delete_term(term);
         let mut vs = self.vec_state.lock().unwrap();
         vs.by_ino.remove(&ino);
         vs.indexed_file_hashes.remove(&ino);
-        Ok(())
     }
 
     fn upsert_file(
@@ -407,11 +415,10 @@ impl HybridSearchEngine {
         let mut vs = self.vec_state.lock().unwrap();
         let mut entries = Vec::with_capacity(chunks.len());
         for c in chunks {
-            if vs.embeddings.contains_key(&c.hash) {
-                self.embedding_dedup_hits.fetch_add(1, Ordering::Relaxed);
+            if let Entry::Vacant(e) = vs.embeddings.entry(c.hash) {
+                e.insert(embed_text_local(&c.text));
             } else {
-                let emb = embed_text_local(&c.text);
-                vs.embeddings.insert(c.hash, emb);
+                self.embedding_dedup_hits.fetch_add(1, Ordering::Relaxed);
             }
             self.ast_chunks_created.fetch_add(1, Ordering::Relaxed);
             entries.push(VectorEntry {
@@ -431,8 +438,8 @@ impl HybridSearchEngine {
     pub fn search_hybrid(&self, query_str: &str, top_k: usize) -> Result<Vec<SearchHit>> {
         let searcher = self.reader.searcher();
         let parser = QueryParser::for_index(&self.index, vec![self.f_path, self.f_body]);
-        let bm25_ranks: HashMap<u64, (usize, String)> =
-            if let Ok(query) = parser.parse_query(query_str) {
+        let bm25_ranks: HashMap<u64, (usize, String)> = match parser.parse_query(query_str) {
+            Ok(query) => {
                 let top = searcher.search(&query, &TopDocs::with_limit(top_k * 3).order_by_score())?;
                 let mut m = HashMap::new();
                 for (rank, (_score, addr)) in top.into_iter().enumerate() {
@@ -450,9 +457,12 @@ impl HybridSearchEngine {
                     m.entry(ino).or_insert((rank + 1, path));
                 }
                 m
-            } else {
+            }
+            Err(e) => {
+                warn!(error = %e, "Tantivy query parse failed; using vector-only fallback");
                 HashMap::new()
-            };
+            }
+        };
 
         let q_emb = embed_text_local(query_str);
         let vec_ranked: Vec<(u64, String, String, f32)> = {
