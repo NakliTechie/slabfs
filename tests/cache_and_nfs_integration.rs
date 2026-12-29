@@ -97,9 +97,11 @@ async fn nfsv3_posix_parity_matrix_and_tcp_bind() {
     assert_eq!(bytes, b"fn main() { println!(\"YO\"); }");
 
     // setattr truncate + mode
-    let mut sa = sattr3::default();
-    sa.size = set_size3::size(9);
-    sa.mode = set_mode3::mode(0o600);
+    let sa = sattr3 {
+        size: set_size3::size(9),
+        mode: set_mode3::mode(0o600),
+        ..Default::default()
+    };
     let new_attr = nfs.setattr(f_id, sa).await.unwrap();
     assert_eq!(new_attr.size, 9);
     assert_eq!(new_attr.mode, 0o600);
