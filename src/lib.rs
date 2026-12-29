@@ -8,5 +8,6 @@ pub mod meta;
 pub mod nfs;
 pub mod search;
 pub mod slab;
+pub mod wlog;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

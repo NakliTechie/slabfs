@@ -34,7 +34,13 @@ impl SlabNfs {
     fn fattr(&self, a: &InodeAttr) -> fattr3 {
         let uid = if a.uid == 0 { self.default_uid } else { a.uid };
         let gid = if a.gid == 0 { self.default_gid } else { a.gid };
-        to_fattr3(a, uid, gid)
+        let mut attr = to_fattr3(a, uid, gid);
+        if a.kind == InodeKind::File {
+            let eff = self.fs.effective_size(a.ino, a.size);
+            attr.size = eff;
+            attr.used = eff;
+        }
+        attr
     }
 }
 
@@ -141,17 +147,26 @@ impl NFSFileSystem for SlabNfs {
 
     async fn read(&self, id: fileid3, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
         let attr = self.fs.meta.getattr(id).await.map_err(map_err)?;
+        let eff_size = self.fs.effective_size(id, attr.size);
         let data = self
             .fs
             .read_inode(id, offset, count as usize)
             .await
             .map_err(map_err)?;
-        let eof = offset + data.len() as u64 >= attr.size;
+        let eof = offset + data.len() as u64 >= eff_size;
         Ok((data, eof))
     }
 
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
         let hint = format!("ino:{id}");
+        if self.fs.has_write_log() {
+            self.fs
+                .write_inode_logged(id, offset, data, false, &hint)
+                .await
+                .map_err(map_err)?;
+            let attr = self.fs.meta.getattr(id).await.map_err(map_err)?;
+            return Ok(self.fattr(&attr));
+        }
         let attr = self
             .fs
             .write_inode(id, offset, data, false, &hint)

@@ -103,6 +103,7 @@ use crate::meta::{
 use crate::slab::{
     ChunkHash, ChunkLocation, FileExtent, SlabConfig, SlabStatsSnapshot, SlabStore, SyncChunkCache,
 };
+use crate::wlog::{DirtyInodeBatch, LsvdWriteLog, WriteLogStatsSnapshot};
 
 /// Tool manifest entry (Build Doctrine: "two doors, one core").
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +155,8 @@ pub struct SlabFsCore {
     /// and eagerly on ingest) so reads and dedup checks stay O(1) without extra
     /// metadata lookups.
     chunk_index: RwLock<HashMap<ChunkHash, ChunkLocation>>,
+    /// Optional LSVD local NVMe sequential write-back log + group-commit flusher.
+    wlog: Option<Arc<LsvdWriteLog>>,
 }
 
 impl SlabFsCore {
@@ -172,7 +175,28 @@ impl SlabFsCore {
             slabs,
             meta,
             chunk_index: RwLock::new(HashMap::new()),
+            wlog: None,
         })
+    }
+
+    pub fn with_write_log(mut self, wlog: Arc<LsvdWriteLog>) -> Self {
+        self.wlog = Some(wlog);
+        self
+    }
+
+    pub fn has_write_log(&self) -> bool {
+        self.wlog.is_some()
+    }
+
+    pub fn wlog_stats(&self) -> Option<WriteLogStatsSnapshot> {
+        self.wlog.as_ref().map(|w| w.stats())
+    }
+
+    pub fn effective_size(&self, ino: u64, base_size: u64) -> u64 {
+        match &self.wlog {
+            Some(w) => w.overlay_size(ino, base_size),
+            None => base_size,
+        }
     }
 
     pub async fn flush(&self) -> Result<()> {
@@ -182,8 +206,76 @@ impl SlabFsCore {
     }
 
     pub async fn close(self) -> Result<()> {
+        if self.wlog.is_some() {
+            self.sync_write_log(0).await?;
+        }
         self.slabs.flush().await?;
         self.meta.close().await?;
+        Ok(())
+    }
+
+    /// Append a write to the local LSVD NVMe write-back log (if configured),
+    /// returning the assigned log sequence number for optional `sync_write_log`.
+    /// Falls back to direct `write_inode` when no write log is attached.
+    pub async fn write_inode_logged(
+        &self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+        replace_all: bool,
+        path_hint: &str,
+    ) -> MetaResult<u64> {
+        if let Some(ref wlog) = self.wlog {
+            let seq = wlog
+                .append(ino, offset, data, replace_all, path_hint)
+                .map_err(MetaError::Other)?;
+            return Ok(seq);
+        }
+        self.write_inode(ino, offset, data, replace_all, path_hint)
+            .await?;
+        Ok(0)
+    }
+
+    /// Leader-elected group commit: flushes all uncommitted LSVD write-log
+    /// batches up to at least `target_seq` (`0` = flush all currently dirty)
+    /// into immutable object-store slabs + SlateDB, then checkpoints `wlog.bin`.
+    pub async fn sync_write_log(&self, target_seq: u64) -> Result<()> {
+        let Some(ref wlog) = self.wlog else {
+            return self.flush().await;
+        };
+        wlog.group_commit(target_seq, |batches| async move {
+            self.apply_dirty_batches(batches).await?;
+            self.flush().await
+        })
+        .await
+    }
+
+    /// Replay any prefix-consistent uncommitted records recovered from `wlog.bin`
+    /// on startup. Returns the number of recovered records replayed.
+    pub async fn recover_write_log(&self) -> Result<usize> {
+        let Some(ref wlog) = self.wlog else {
+            return Ok(0);
+        };
+        let recovered = wlog.stats().recovered_records as usize;
+        if recovered > 0 {
+            self.sync_write_log(0).await?;
+        }
+        Ok(recovered)
+    }
+
+    async fn apply_dirty_batches(&self, batches: Vec<DirtyInodeBatch>) -> Result<()> {
+        for batch in batches {
+            for patch in batch.patches {
+                self.write_inode(
+                    batch.ino,
+                    patch.offset,
+                    &patch.data,
+                    patch.replace_all,
+                    &batch.path_hint,
+                )
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -302,6 +394,9 @@ impl SlabFsCore {
         new_size: u64,
         path_hint: &str,
     ) -> MetaResult<InodeAttr> {
+        if self.wlog.is_some() {
+            self.sync_write_log(0).await.map_err(MetaError::Other)?;
+        }
         let existing = self.meta.getattr(ino).await?;
         if existing.kind != InodeKind::File {
             return Err(MetaError::IsADirectory);
@@ -363,7 +458,8 @@ impl SlabFsCore {
         }
 
         let idx = self.chunk_index.read().await;
-        self.slabs
+        let mut out = self
+            .slabs
             .read_extents(&attr.extents, attr.size, offset, len, |h| {
                 idx.get(h).cloned().ok_or_else(|| {
                     let hex = blake3::Hash::from_bytes(*h).to_hex();
@@ -371,12 +467,17 @@ impl SlabFsCore {
                 })
             })
             .await
-            .map_err(MetaError::Other)
+            .map_err(MetaError::Other)?;
+        if let Some(ref wlog) = self.wlog {
+            wlog.overlay_read(ino, offset, &mut out, len, attr.size);
+        }
+        Ok(out)
     }
 
     pub async fn read_file_path(&self, path: &str) -> MetaResult<Vec<u8>> {
         let attr = self.resolve_path(path).await?;
-        self.read_inode(attr.ino, 0, attr.size as usize).await
+        let eff_size = self.effective_size(attr.ino, attr.size);
+        self.read_inode(attr.ino, 0, eff_size as usize).await
     }
 
     pub async fn tail_wal(&self, after_seq: u64, limit: usize) -> Result<Vec<MutationEvent>> {

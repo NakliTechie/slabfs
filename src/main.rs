@@ -9,6 +9,7 @@ use slabfs::fs_core::{SlabFsCore, open_object_store};
 use slabfs::nfs::SlabNfs;
 use slabfs::search::HybridSearchEngine;
 use slabfs::slab::SlabConfig;
+use slabfs::wlog::LsvdWriteLog;
 
 #[derive(Parser)]
 #[command(
@@ -40,6 +41,9 @@ enum Command {
         allow_http: bool,
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        /// Optional local NVMe LSVD write-back log directory (defaults to <cache-dir>/wlog)
+        #[arg(long)]
+        wlog_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 64)]
         ram_cache_mb: usize,
         #[arg(long, default_value_t = 12049)]
@@ -103,15 +107,24 @@ async fn main() -> Result<()> {
             endpoint,
             allow_http,
             cache_dir,
+            wlog_dir,
             ram_cache_mb,
             port,
         } => {
             let obj_store = open_object_store(&store, endpoint.as_deref(), allow_http)?;
+            let effective_wlog = wlog_dir.or_else(|| cache_dir.as_ref().map(|d| d.join("wlog")));
             let cache = Arc::new(HybridChunkCache::new(ram_cache_mb * 1024 * 1024, cache_dir)?);
-            let fs = Arc::new(
-                SlabFsCore::open(obj_store, "meta", SlabConfig::default(), Some(cache)).await?,
-            );
-            let nfs = SlabNfs::new(fs);
+            let mut fs =
+                SlabFsCore::open(obj_store, "meta", SlabConfig::default(), Some(cache)).await?;
+            if let Some(wdir) = effective_wlog {
+                let wlog = Arc::new(LsvdWriteLog::open(&wdir)?);
+                fs = fs.with_write_log(wlog);
+                let recovered = fs.recover_write_log().await?;
+                if recovered > 0 {
+                    eprintln!("slabfs: recovered {recovered} prefix-consistent write-log records");
+                }
+            }
+            let nfs = SlabNfs::new(Arc::new(fs));
             let bind_addr = format!("127.0.0.1:{port}");
             let listener = NFSTcpListener::bind(&bind_addr, nfs).await?;
             println!(

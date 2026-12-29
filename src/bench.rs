@@ -20,6 +20,7 @@ use crate::cache::HybridChunkCache;
 use crate::fs_core::SlabFsCore;
 use crate::search::HybridSearchEngine;
 use crate::slab::SlabConfig;
+use crate::wlog::LsvdWriteLog;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StormMetrics {
@@ -47,10 +48,23 @@ pub struct SearchBenchMetrics {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LsvdBenchMetrics {
+    pub random_rw_ops: usize,
+    pub random_rw_iops: f64,
+    pub db_txns: usize,
+    pub db_tps: f64,
+    pub synced_1_writer_per_sec: f64,
+    pub synced_16_writers_per_sec: f64,
+    pub group_commits_16w: u64,
+    pub cold_seq_read_mib_s: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchReport {
     pub build_profile: &'static str,
     pub storm: Vec<StormMetrics>,
     pub search: SearchBenchMetrics,
+    pub lsvd: LsvdBenchMetrics,
 }
 
 fn generate_npm_tree(num_packages: usize) -> Vec<(String, Vec<u8>)> {
@@ -237,6 +251,8 @@ pub async fn run_full_benchmark(num_packages: usize) -> Result<BenchReport> {
 
     fs.close().await?;
 
+    let lsvd = run_lsvd_workloads(&tmp).await?;
+
     Ok(BenchReport {
         build_profile: if cfg!(debug_assertions) {
             "debug"
@@ -245,6 +261,153 @@ pub async fn run_full_benchmark(num_packages: usize) -> Result<BenchReport> {
         },
         storm: vec![local_metrics, naive_metrics, slab_metrics],
         search: search_metrics,
+        lsvd,
+    })
+}
+
+async fn run_lsvd_workloads(tmp: &TempDir) -> Result<LsvdBenchMetrics> {
+    let lsvd_obj = tmp.path().join("lsvd_obj");
+    std::fs::create_dir_all(&lsvd_obj)?;
+    let store = Arc::new(LocalFileSystem::new_with_prefix(&lsvd_obj)?);
+    let cache = Arc::new(HybridChunkCache::new(
+        64 * 1024 * 1024,
+        Some(tmp.path().join("lsvd_nvme")),
+    )?);
+    let wlog = Arc::new(LsvdWriteLog::open(&tmp.path().join("lsvd_wlog"))?);
+    let fs = Arc::new(
+        SlabFsCore::open(store.clone(), "meta", SlabConfig::default(), Some(cache))
+            .await?
+            .with_write_log(wlog),
+    );
+
+    // Seed a 4 MiB virtual disk file for random 4 KiB R/W and DB page transactions.
+    let disk_size = 4 * 1024 * 1024usize;
+    let init_buf: Vec<u8> = (0..disk_size).map(|i| ((i * 31) & 0xff) as u8).collect();
+    fs.mkdir_p("/vdisk", 0o755).await?;
+    let vdisk = fs.write_file_path("/vdisk/main.img", &init_buf).await?;
+    fs.flush().await?;
+
+    // 1. Random 4 KiB reads and writes via LSVD NVMe write-back log + overlay read.
+    let n_rw = 2_000usize;
+    let page = vec![0x5Au8; 4096];
+    let num_pages = (disk_size / 4096) as u64;
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let t_rw = Instant::now();
+    let mut acc = 0usize;
+    for i in 0..n_rw {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let pg = (state >> 16) % num_pages;
+        let off = pg * 4096;
+        if i % 2 == 0 {
+            fs.write_inode_logged(vdisk.ino, off, &page, false, "/vdisk/main.img")
+                .await?;
+        } else {
+            let got = fs.read_inode(vdisk.ino, off, 4096).await?;
+            acc ^= got.len();
+        }
+    }
+    let rw_secs = t_rw.elapsed().as_secs_f64().max(1e-9);
+    std::hint::black_box(acc);
+    let random_rw_iops = round_decimals(n_rw as f64 / rw_secs, 1);
+
+    // 2. Simulated DB read-modify-write page transactions (WAL append + local sync).
+    let n_txns = 400usize;
+    let wal_rec = vec![0xA5u8; 512];
+    let t_txn = Instant::now();
+    for i in 0..n_txns {
+        let off = ((i as u64 * 17) % num_pages) * 4096;
+        let mut buf = fs.read_inode(vdisk.ino, off, 4096).await?;
+        if !buf.is_empty() {
+            buf[0] = buf[0].wrapping_add(1);
+        }
+        fs.write_inode_logged(vdisk.ino, off, &buf, false, "/vdisk/main.img")
+            .await?;
+        fs.write_inode_logged(vdisk.ino, (i as u64) * 512, &wal_rec, false, "/vdisk/main.img")
+            .await?;
+    }
+    let txn_secs = t_txn.elapsed().as_secs_f64().max(1e-9);
+    let db_tps = round_decimals(n_txns as f64 / txn_secs, 1);
+    fs.sync_write_log(0).await?;
+
+    // 3. Single-writer durable synced writes (surviving server loss -> object store).
+    let sync_file = fs.write_file_path("/vdisk/sync1.bin", b"init").await?;
+    let n_sync1 = 20usize;
+    let t_s1 = Instant::now();
+    for i in 0..n_sync1 {
+        let payload = format!("sync1-record-{i:04}");
+        let seq = fs
+            .write_inode_logged(
+                sync_file.ino,
+                (i as u64) * 64,
+                payload.as_bytes(),
+                false,
+                "/vdisk/sync1.bin",
+            )
+            .await?;
+        fs.sync_write_log(seq).await?;
+    }
+    let s1_secs = t_s1.elapsed().as_secs_f64().max(1e-9);
+    let synced_1_writer_per_sec = round_decimals(n_sync1 as f64 / s1_secs, 1);
+
+    // 4. 16 concurrent writers doing durable synced writes via group commit.
+    let mut writer_inos = Vec::with_capacity(16);
+    for w in 0..16 {
+        let p = format!("/vdisk/w_{w}.bin");
+        let a = fs.write_file_path(&p, b"init").await?;
+        writer_inos.push((a.ino, p));
+    }
+    fs.sync_write_log(0).await?;
+    let commits_before = fs.wlog_stats().map(|s| s.group_commits).unwrap_or(0);
+    let rounds_per_writer = 8usize;
+    let total_16w = 16 * rounds_per_writer;
+    let t_s16 = Instant::now();
+    let mut handles = Vec::with_capacity(16);
+    for (ino, path) in writer_inos {
+        let fs_c = fs.clone();
+        handles.push(tokio::spawn(async move {
+            for r in 0..rounds_per_writer {
+                let payload = format!("w-{ino}-r-{r:04}");
+                let seq = fs_c
+                    .write_inode_logged(ino, (r as u64) * 64, payload.as_bytes(), false, &path)
+                    .await?;
+                fs_c.sync_write_log(seq).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }));
+    }
+    for h in handles {
+        h.await??;
+    }
+    let s16_secs = t_s16.elapsed().as_secs_f64().max(1e-9);
+    let synced_16_writers_per_sec = round_decimals(total_16w as f64 / s16_secs, 1);
+    let commits_after = fs.wlog_stats().map(|s| s.group_commits).unwrap_or(0);
+    let group_commits_16w = commits_after.saturating_sub(commits_before);
+
+    // 5. Cold sequential read (reopen without cache so data is fetched from object store).
+    let seq_size = 8 * 1024 * 1024usize;
+    let seq_buf: Vec<u8> = (0..seq_size).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+    fs.write_file_path("/vdisk/cold_seq.bin", &seq_buf).await?;
+    fs.flush().await?;
+    drop(fs);
+
+    let cold_fs = SlabFsCore::open(store, "meta", SlabConfig::default(), None).await?;
+    let t_cold = Instant::now();
+    let read_back = cold_fs.read_file_path("/vdisk/cold_seq.bin").await?;
+    let cold_secs = t_cold.elapsed().as_secs_f64().max(1e-9);
+    assert_eq!(read_back.len(), seq_size);
+    let cold_seq_read_mib_s =
+        round_decimals((seq_size as f64 / (1024.0 * 1024.0)) / cold_secs, 1);
+    cold_fs.close().await?;
+
+    Ok(LsvdBenchMetrics {
+        random_rw_ops: n_rw,
+        random_rw_iops,
+        db_txns: n_txns,
+        db_tps,
+        synced_1_writer_per_sec,
+        synced_16_writers_per_sec,
+        group_commits_16w,
+        cold_seq_read_mib_s,
     })
 }
 
