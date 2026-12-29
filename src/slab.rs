@@ -79,7 +79,7 @@ pub struct SlabStatsSnapshot {
 struct ActiveSlab {
     slab_id: String,
     buf: Vec<u8>,
-    pending_chunks: Vec<(ChunkHash, ChunkLocation)>,
+    pending_chunks: Vec<ChunkHash>,
 }
 
 impl ActiveSlab {
@@ -96,8 +96,7 @@ impl ActiveSlab {
     }
 }
 
-/// Synchronous in-process cache hook trait (keeps Batch A dependency-light;
-/// Batch B plugs `foyer` hybrid RAM + NVMe cache directly into this hook).
+/// Synchronous in-process chunk-cache hook for `SlabStore`.
 pub trait SyncChunkCache: Send + Sync {
     fn get(&self, hash: &ChunkHash) -> Option<Bytes>;
     fn insert(&self, hash: ChunkHash, raw: Bytes);
@@ -176,7 +175,6 @@ impl SlabStore {
 
         let mut extents = Vec::new();
         let mut newly_added: Vec<(ChunkHash, ChunkLocation)> = Vec::new();
-        let mut seen_in_call: HashMap<ChunkHash, ()> = HashMap::new();
 
         // FastCDC handles buffers smaller than min_chunk by emitting a single chunk.
         let chunk_slices: Vec<(usize, usize)> = if data.len() <= self.cfg.min_chunk as usize {
@@ -207,15 +205,11 @@ impl SlabStore {
                     chunk_hash: hash,
                 });
 
-                if seen_in_call.contains_key(&hash)
-                    || unflushed.contains_key(&hash)
-                    || is_known(&hash)
-                {
+                if unflushed.contains_key(&hash) || is_known(&hash) {
                     self.dedup_hits.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
 
-                seen_in_call.insert(hash, ());
                 let compressed = zstd::bulk::compress(slice, self.cfg.zstd_level)
                     .context("zstd compress chunk")?;
                 let offset = active.buf.len() as u64;
@@ -228,7 +222,7 @@ impl SlabStore {
                     compressed_len,
                     raw_len: len as u32,
                 };
-                active.pending_chunks.push((hash, loc.clone()));
+                active.pending_chunks.push(hash);
                 unflushed.insert(hash, Bytes::copy_from_slice(slice));
                 newly_added.push((hash, loc));
                 self.unique_raw_bytes
@@ -256,8 +250,7 @@ impl SlabStore {
             }
             let seq = self.slab_seq.fetch_add(1, Ordering::Relaxed);
             let old = std::mem::replace(&mut *active, ActiveSlab::new(seq));
-            let hashes: Vec<ChunkHash> = old.pending_chunks.into_iter().map(|(h, _)| h).collect();
-            (old.slab_id, Bytes::from(old.buf), hashes)
+            (old.slab_id, Bytes::from(old.buf), old.pending_chunks)
         };
 
         let obj_path = ObjPath::from(format!("{}/{}", self.cfg.prefix, slab_id));
@@ -274,10 +267,10 @@ impl SlabStore {
         // Move flushed chunks into cache (if configured) and drop from unflushed_raw.
         let mut unflushed = self.unflushed_raw.lock().await;
         for h in flushed_hashes {
-            if let Some(raw) = unflushed.remove(&h) {
-                if let Some(ref c) = self.cache {
-                    c.insert(h, raw);
-                }
+            if let Some(raw) = unflushed.remove(&h)
+                && let Some(ref c) = self.cache
+            {
+                c.insert(h, raw);
             }
         }
 
@@ -285,14 +278,14 @@ impl SlabStore {
     }
 
     /// Read a single chunk by hash & physical location using an exact byte-range GET.
-    pub async fn read_chunk(&self, hash: &ChunkHash, loc: &ChunkLocation) -> Result<Bytes> {
+    async fn read_chunk(&self, hash: &ChunkHash, loc: &ChunkLocation) -> Result<Bytes> {
         if let Some(raw) = self.unflushed_raw.lock().await.get(hash).cloned() {
             return Ok(raw);
         }
-        if let Some(ref c) = self.cache {
-            if let Some(raw) = c.get(hash) {
-                return Ok(raw);
-            }
+        if let Some(ref c) = self.cache
+            && let Some(raw) = c.get(hash)
+        {
+            return Ok(raw);
         }
 
         let obj_path = ObjPath::from(format!("{}/{}", self.cfg.prefix, loc.slab_id));

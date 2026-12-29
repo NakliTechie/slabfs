@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::meta::{
-    DirEntry, InodeAttr, InodeKind, MetaError, MetaResult, MetaStore, MutationEvent, ROOT_INO,
-    split_parent_leaf,
+    InodeAttr, InodeKind, MetaError, MetaResult, MetaStore, MutationEvent, ROOT_INO,
 };
 use crate::slab::{
     ChunkHash, ChunkLocation, FileExtent, SlabConfig, SlabStatsSnapshot, SlabStore, SyncChunkCache,
@@ -141,8 +140,7 @@ impl SlabFsCore {
 
     /// Write an entire file at `path` (creating it if needed, overwriting if present).
     pub async fn write_file_path(&self, path: &str, data: &[u8]) -> MetaResult<InodeAttr> {
-        let (parents, leaf) =
-            split_parent_leaf(path).map_err(|e| MetaError::Invalid(e.to_string()))?;
+        let (parents, leaf) = split_parent_leaf(path)?;
         let mut parent_ino = ROOT_INO;
         for seg in parents {
             let child = self.meta.lookup(parent_ino, seg).await?;
@@ -279,15 +277,14 @@ impl SlabFsCore {
         if !missing.is_empty() {
             let mut idx = self.chunk_index.write().await;
             for h in missing {
-                if !idx.contains_key(&h) {
-                    if let Some(loc) = self
+                if !idx.contains_key(&h)
+                    && let Some(loc) = self
                         .meta
                         .get_chunk_location(&h)
                         .await
                         .map_err(MetaError::Other)?
-                    {
-                        idx.insert(h, loc);
-                    }
+                {
+                    idx.insert(h, loc);
                 }
             }
         }
@@ -295,9 +292,10 @@ impl SlabFsCore {
         let idx = self.chunk_index.read().await;
         self.slabs
             .read_extents(&attr.extents, attr.size, offset, len, |h| {
-                idx.get(h)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("missing chunk location for {}", hex_prefix(h)))
+                idx.get(h).cloned().ok_or_else(|| {
+                    let hex = blake3::Hash::from_bytes(*h).to_hex();
+                    anyhow::anyhow!("missing chunk location for {}", &hex[..8])
+                })
             })
             .await
             .map_err(MetaError::Other)
@@ -308,19 +306,23 @@ impl SlabFsCore {
         self.read_inode(attr.ino, 0, attr.size as usize).await
     }
 
-    pub async fn readdir_path(&self, path: &str) -> MetaResult<Vec<DirEntry>> {
-        let attr = self.resolve_path(path).await?;
-        self.meta.readdir(attr.ino).await
-    }
-
     pub async fn tail_wal(&self, after_seq: u64, limit: usize) -> Result<Vec<MutationEvent>> {
         self.meta.read_wal_since(after_seq, limit).await
     }
 }
 
+/// Split a POSIX path into `(parent_segments, leaf_name)`.
+fn split_parent_leaf(path: &str) -> MetaResult<(Vec<&str>, &str)> {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(&leaf) = parts.last() else {
+        return Err(MetaError::Invalid("path cannot be root".to_string()));
+    };
+    Ok((parts[..parts.len() - 1].to_vec(), leaf))
+}
+
 /// Splice newly written extents `[write_start, write_end)` over `existing`,
 /// trimming or splitting any overlapped old extents and sorting by `file_offset`.
-pub fn splice_extents(
+fn splice_extents(
     existing: &[FileExtent],
     write_start: u64,
     write_end: u64,
@@ -353,8 +355,4 @@ pub fn splice_extents(
     out.extend(replacement.iter().cloned());
     out.sort_by_key(|e| e.file_offset);
     out
-}
-
-fn hex_prefix(h: &ChunkHash) -> String {
-    h[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
