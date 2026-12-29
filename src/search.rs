@@ -459,7 +459,7 @@ impl HybridSearchEngine {
                 m
             }
             Err(e) => {
-                warn!(query = query_str, error = %e, "Tantivy query parse failed; using vector-only fallback");
+                warn!(error = %e, "Tantivy query parse failed; using vector-only fallback");
                 HashMap::new()
             }
         };

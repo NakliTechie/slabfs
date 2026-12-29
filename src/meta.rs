@@ -311,7 +311,6 @@ impl MetaStore {
         parent: u64,
         name: &str,
         mut attr: InodeAttr,
-        inc_parent_nlink: bool,
         wal_mkdir_path: Option<&str>,
     ) -> MetaResult<InodeAttr> {
         let mut p_attr = self.getattr(parent).await?;
@@ -327,7 +326,7 @@ impl MetaStore {
         attr.atime_ns = t;
         attr.mtime_ns = t;
         attr.ctime_ns = t;
-        if inc_parent_nlink {
+        if attr.kind == InodeKind::Dir {
             p_attr.nlink = p_attr.nlink.saturating_add(1);
         }
         p_attr.mtime_ns = t;
@@ -380,7 +379,7 @@ impl MetaStore {
             extents: Vec::new(),
             symlink_target: None,
         };
-        self.create_entry(parent, name, attr, true, Some(path_hint)).await
+        self.create_entry(parent, name, attr, Some(path_hint)).await
     }
 
     pub async fn create_file(&self, parent: u64, name: &str, mode: u32) -> MetaResult<InodeAttr> {
@@ -399,7 +398,7 @@ impl MetaStore {
             extents: Vec::new(),
             symlink_target: None,
         };
-        self.create_entry(parent, name, attr, false, None).await
+        self.create_entry(parent, name, attr, None).await
     }
 
     pub async fn symlink(&self, parent: u64, name: &str, target: &str) -> MetaResult<InodeAttr> {
@@ -418,7 +417,7 @@ impl MetaStore {
             extents: Vec::new(),
             symlink_target: Some(target.to_string()),
         };
-        self.create_entry(parent, name, attr, false, None).await
+        self.create_entry(parent, name, attr, None).await
     }
 
     pub async fn unlink(&self, parent: u64, name: &str, path_hint: &str) -> MetaResult<()> {
