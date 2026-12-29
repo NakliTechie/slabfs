@@ -242,23 +242,26 @@ impl SlabStore {
     }
 
     /// Flush the active slab buffer to immutable object storage.
+    /// Keeps the active slab intact if `store.put()` fails so transient errors
+    /// can be retried without data loss.
     pub async fn flush(&self) -> Result<Option<String>> {
-        let (slab_id, payload, flushed_hashes) = {
-            let mut active = self.active.lock().await;
-            if active.buf.is_empty() {
-                return Ok(None);
-            }
-            let seq = self.slab_seq.fetch_add(1, Ordering::Relaxed);
-            let old = std::mem::replace(&mut *active, ActiveSlab::new(seq));
-            (old.slab_id, Bytes::from(old.buf), old.pending_chunks)
-        };
+        let mut active = self.active.lock().await;
+        if active.buf.is_empty() {
+            return Ok(None);
+        }
 
+        let slab_id = active.slab_id.clone();
         let obj_path = ObjPath::from(format!("{}/{}", self.cfg.prefix, slab_id));
+        let payload = Bytes::copy_from_slice(&active.buf);
         let payload_len = payload.len() as u64;
         self.store
             .put(&obj_path, payload.into())
             .await
             .with_context(|| format!("put slab {obj_path}"))?;
+
+        let seq = self.slab_seq.fetch_add(1, Ordering::Relaxed);
+        let old = std::mem::replace(&mut *active, ActiveSlab::new(seq));
+        drop(active);
 
         self.compressed_bytes_written
             .fetch_add(payload_len, Ordering::Relaxed);
@@ -266,7 +269,7 @@ impl SlabStore {
 
         // Move flushed chunks into cache (if configured) and drop from unflushed_raw.
         let mut unflushed = self.unflushed_raw.lock().await;
-        for h in flushed_hashes {
+        for h in old.pending_chunks {
             if let Some(raw) = unflushed.remove(&h)
                 && let Some(ref c) = self.cache
             {

@@ -6,10 +6,96 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use object_store::ObjectStore;
+use object_store::aws::AmazonS3Builder;
+use object_store::gcp::GoogleCloudStorageBuilder;
+use object_store::local::LocalFileSystem;
+use object_store::path::Path as ObjPath;
+use object_store::prefix::PrefixStore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+
+/// Open an `ObjectStore` from a local path or cloud bucket URL.
+///
+/// Supported schemes:
+/// - `s3://<bucket>[/<prefix>]` (AWS S3 / MinIO / S3-compatible; reads `AWS_*` env vars)
+/// - `r2://<bucket>[/<prefix>]` (Cloudflare R2; reads `AWS_*` plus `R2_ENDPOINT` or `CLOUDFLARE_ACCOUNT_ID`)
+/// - `gs://<bucket>[/<prefix>]` (Google Cloud Storage; reads `GOOGLE_*` env vars)
+/// - `file://<path>` or any plain filesystem path (local directory)
+pub fn open_object_store(
+    spec: &str,
+    endpoint: Option<&str>,
+    allow_http: bool,
+) -> Result<Arc<dyn ObjectStore>> {
+    if let Some(rest) = spec.strip_prefix("s3://").or_else(|| spec.strip_prefix("r2://")) {
+        let is_r2 = spec.starts_with("r2://");
+        let (bucket, prefix) = split_bucket_prefix(rest)?;
+        let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+        if allow_http {
+            builder = builder.with_allow_http(true);
+        }
+        let resolved_endpoint = endpoint.map(str::to_string).or_else(|| {
+            if is_r2 {
+                std::env::var("R2_ENDPOINT").ok().or_else(|| {
+                    std::env::var("CLOUDFLARE_ACCOUNT_ID")
+                        .ok()
+                        .map(|id| format!("https://{id}.r2.cloudflarestorage.com"))
+                })
+            } else {
+                None
+            }
+        });
+        if let Some(ep) = resolved_endpoint {
+            builder = builder.with_endpoint(ep);
+        }
+        if is_r2 && std::env::var("AWS_REGION").is_err() && std::env::var("AWS_DEFAULT_REGION").is_err() {
+            builder = builder.with_region("auto");
+        }
+        let store = builder
+            .build()
+            .with_context(|| format!("build S3/R2 object store for {spec}"))?;
+        return Ok(wrap_prefix(store, prefix));
+    }
+
+    if let Some(rest) = spec.strip_prefix("gs://") {
+        let (bucket, prefix) = split_bucket_prefix(rest)?;
+        let store = GoogleCloudStorageBuilder::from_env()
+            .with_bucket_name(bucket)
+            .build()
+            .with_context(|| format!("build GCS object store for {spec}"))?;
+        return Ok(wrap_prefix(store, prefix));
+    }
+
+    let local_path = spec.strip_prefix("file://").unwrap_or(spec);
+    if local_path.is_empty() {
+        bail!("store path cannot be empty");
+    }
+    std::fs::create_dir_all(local_path)
+        .with_context(|| format!("create local store directory {local_path}"))?;
+    let store = LocalFileSystem::new_with_prefix(local_path)
+        .with_context(|| format!("open local store at {local_path}"))?;
+    Ok(Arc::new(store))
+}
+
+fn split_bucket_prefix(rest: &str) -> Result<(&str, Option<&str>)> {
+    let trimmed = rest.trim_matches('/');
+    if trimmed.is_empty() {
+        bail!("bucket URL must include a bucket name");
+    }
+    match trimmed.split_once('/') {
+        Some((bucket, prefix)) if !prefix.is_empty() => Ok((bucket, Some(prefix))),
+        Some((bucket, _)) => Ok((bucket, None)),
+        None => Ok((trimmed, None)),
+    }
+}
+
+fn wrap_prefix<T: ObjectStore>(store: T, prefix: Option<&str>) -> Arc<dyn ObjectStore> {
+    match prefix {
+        Some(p) => Arc::new(PrefixStore::new(store, ObjPath::from(p))),
+        None => Arc::new(store),
+    }
+}
 
 use crate::meta::{
     InodeAttr, InodeKind, MetaError, MetaResult, MetaStore, MutationEvent, ROOT_INO,
@@ -194,16 +280,8 @@ impl SlabFsCore {
             let write_end = offset + data.len() as u64;
             let spliced = splice_extents(&existing.extents, offset, write_end, &new_extents);
             let new_size = existing.size.max(write_end);
-            // Compute composite content hash over extent hashes + size for fast change detection
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(&new_size.to_le_bytes());
-            for e in &spliced {
-                hasher.update(&e.file_offset.to_le_bytes());
-                hasher.update(&e.chunk_offset.to_le_bytes());
-                hasher.update(&e.len.to_le_bytes());
-                hasher.update(&e.chunk_hash);
-            }
-            (spliced, new_size, *hasher.finalize().as_bytes())
+            let hash = hash_extents(new_size, &spliced);
+            (spliced, new_size, hash)
         };
 
         self.meta
@@ -240,17 +318,12 @@ impl SlabFsCore {
                 trimmed.push(e);
             }
         }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&new_size.to_le_bytes());
-        for e in &trimmed {
-            hasher.update(&e.chunk_hash);
-            hasher.update(&e.len.to_le_bytes());
-        }
+        let content_hash = hash_extents(new_size, &trimmed);
         self.meta
             .put_chunks_and_update_file(
                 ino,
                 new_size,
-                *hasher.finalize().as_bytes(),
+                content_hash,
                 trimmed,
                 &[],
                 path_hint,
@@ -309,6 +382,19 @@ impl SlabFsCore {
     pub async fn tail_wal(&self, after_seq: u64, limit: usize) -> Result<Vec<MutationEvent>> {
         self.meta.read_wal_since(after_seq, limit).await
     }
+}
+
+/// Compute a composite BLAKE3 hash over file size and ordered extents.
+fn hash_extents(size: u64, extents: &[FileExtent]) -> ChunkHash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&size.to_le_bytes());
+    for e in extents {
+        hasher.update(&e.file_offset.to_le_bytes());
+        hasher.update(&e.chunk_offset.to_le_bytes());
+        hasher.update(&e.len.to_le_bytes());
+        hasher.update(&e.chunk_hash);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// Split a POSIX path into `(parent_segments, leaf_name)`.

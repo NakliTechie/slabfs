@@ -4,9 +4,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
-use object_store::local::LocalFileSystem;
 use slabfs::cache::HybridChunkCache;
-use slabfs::fs_core::SlabFsCore;
+use slabfs::fs_core::{SlabFsCore, open_object_store};
 use slabfs::nfs::SlabNfs;
 use slabfs::search::HybridSearchEngine;
 use slabfs::slab::SlabConfig;
@@ -30,8 +29,15 @@ enum Command {
     Manifest,
     /// Serve a slabfs object store over NFSv3 (native mount on macOS and Linux)
     Mount {
+        /// Local directory or cloud URL (s3://bucket[/prefix], r2://bucket[/prefix], gs://bucket[/prefix])
+        #[arg(long = "store", alias = "store-dir")]
+        store: String,
+        /// Optional S3/R2 custom endpoint override (e.g. http://127.0.0.1:9000)
         #[arg(long)]
-        store_dir: PathBuf,
+        endpoint: Option<String>,
+        /// Allow plaintext HTTP for local S3-compatible endpoints (e.g. MinIO)
+        #[arg(long, default_value_t = false)]
+        allow_http: bool,
         #[arg(long)]
         cache_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 64)]
@@ -41,8 +47,15 @@ enum Command {
     },
     /// Sync WAL mutations and run a hybrid BM25 + AST vector (RRF) query
     Search {
+        /// Local directory or cloud URL (s3://bucket[/prefix], r2://bucket[/prefix], gs://bucket[/prefix])
+        #[arg(long = "store", alias = "store-dir")]
+        store: String,
+        /// Optional S3/R2 custom endpoint override
         #[arg(long)]
-        store_dir: PathBuf,
+        endpoint: Option<String>,
+        /// Allow plaintext HTTP for local S3-compatible endpoints
+        #[arg(long, default_value_t = false)]
+        allow_http: bool,
         #[arg(long)]
         index_dir: PathBuf,
         #[arg(long)]
@@ -86,16 +99,17 @@ async fn main() -> Result<()> {
             );
         }
         Command::Mount {
-            store_dir,
+            store,
+            endpoint,
+            allow_http,
             cache_dir,
             ram_cache_mb,
             port,
         } => {
-            std::fs::create_dir_all(&store_dir)?;
-            let store = Arc::new(LocalFileSystem::new_with_prefix(&store_dir)?);
+            let obj_store = open_object_store(&store, endpoint.as_deref(), allow_http)?;
             let cache = Arc::new(HybridChunkCache::new(ram_cache_mb * 1024 * 1024, cache_dir)?);
             let fs = Arc::new(
-                SlabFsCore::open(store, "meta", SlabConfig::default(), Some(cache)).await?,
+                SlabFsCore::open(obj_store, "meta", SlabConfig::default(), Some(cache)).await?,
             );
             let nfs = SlabNfs::new(fs);
             let bind_addr = format!("127.0.0.1:{port}");
@@ -106,13 +120,15 @@ async fn main() -> Result<()> {
             listener.handle_forever().await?;
         }
         Command::Search {
-            store_dir,
+            store,
+            endpoint,
+            allow_http,
             index_dir,
             query,
             top_k,
         } => {
-            let store = Arc::new(LocalFileSystem::new_with_prefix(&store_dir)?);
-            let fs = SlabFsCore::open(store, "meta", SlabConfig::default(), None).await?;
+            let obj_store = open_object_store(&store, endpoint.as_deref(), allow_http)?;
+            let fs = SlabFsCore::open(obj_store, "meta", SlabConfig::default(), None).await?;
             let engine = HybridSearchEngine::open_in_dir(&index_dir)?;
             while engine.sync_wal_once(&fs, 500).await? > 0 {}
             let hits = engine.search_hybrid(&query, top_k)?;

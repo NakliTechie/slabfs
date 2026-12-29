@@ -144,3 +144,35 @@ async fn persistence_across_slatedb_reopen() {
     assert_eq!(data, b"durable across restarts via SlateDB + slabs");
     fs2.close().await.unwrap();
 }
+
+#[test]
+fn open_object_store_parses_local_and_cloud_urls() {
+    let tmp = TempDir::new().unwrap();
+    let local = slabfs::fs_core::open_object_store(tmp.path().to_str().unwrap(), None, false);
+    assert!(local.is_ok(), "local path should open: {local:?}");
+
+    let file_url = format!("file://{}", tmp.path().display());
+    assert!(slabfs::fs_core::open_object_store(&file_url, None, false).is_ok());
+
+    // S3 and R2 URLs build cleanly with explicit endpoint override
+    assert!(
+        slabfs::fs_core::open_object_store(
+            "s3://test-bucket/my-prefix",
+            Some("http://127.0.0.1:9000"),
+            true,
+        )
+        .is_ok()
+    );
+    assert!(
+        slabfs::fs_core::open_object_store(
+            "r2://test-bucket/sub",
+            Some("https://example.r2.cloudflarestorage.com"),
+            false,
+        )
+        .is_ok()
+    );
+
+    // Empty bucket name is rejected
+    assert!(slabfs::fs_core::open_object_store("s3://", None, false).is_err());
+    assert!(slabfs::fs_core::open_object_store("", None, false).is_err());
+}

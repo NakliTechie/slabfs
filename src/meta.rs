@@ -530,6 +530,7 @@ impl MetaStore {
 
         let mut batch = WriteBatch::new();
         let mut replaced_ino = None;
+        let mut replaced_kind = None;
         if let Ok(dst) = self.lookup(new_parent, new_name).await {
             if dst.kind == InodeKind::Dir {
                 if src.kind != InodeKind::Dir {
@@ -544,12 +545,27 @@ impl MetaStore {
             if dst.ino != src.ino {
                 batch.delete(key_inode(dst.ino));
                 replaced_ino = Some(dst.ino);
+                replaced_kind = Some(dst.kind);
             }
         }
 
         let t = now_ns();
         let mut updated_src = src.clone();
         updated_src.ctime_ns = t;
+
+        if let (Some(d_ino), Some(InodeKind::File)) = (replaced_ino, replaced_kind) {
+            let del_seq = self.alloc_wal_seq();
+            let del_ev = MutationEvent {
+                seq: del_seq,
+                ts_ns: t,
+                kind: MutationKind::DeleteFile,
+                ino: d_ino,
+                path: new_path_hint.to_string(),
+                content_hash: None,
+                size: 0,
+            };
+            Self::push_wal(&mut batch, del_seq, &del_ev)?;
+        }
 
         let seq = self.alloc_wal_seq();
         let ev = MutationEvent {

@@ -86,3 +86,68 @@ export function verifyConditionalWrite(etag, expected) {
         "deleted file must be removed from search results: {hits_after:?}"
     );
 }
+
+#[tokio::test]
+async fn rename_overwrite_and_rename_into_excluded_dir_clean_index() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(InMemory::new());
+    let fs = SlabFsCore::open(store, "meta", SlabConfig::default(), None)
+        .await
+        .unwrap();
+
+    fs.mkdir_p("/repo/src", 0o755).await.unwrap();
+    fs.mkdir_p("/repo/node_modules", 0o755).await.unwrap();
+
+    fs.write_file_path(
+        "/repo/src/alpha.rs",
+        b"pub fn quartz_handler() -> u32 { 1 }",
+    )
+    .await
+    .unwrap();
+    let beta_attr = fs
+        .write_file_path(
+            "/repo/src/beta.rs",
+            b"pub fn xylophone_legacy() -> u32 { 2 }",
+        )
+        .await
+        .unwrap();
+
+    let engine = HybridSearchEngine::open_in_dir(tmp.path().join("idx2").as_path()).unwrap();
+    engine.sync_wal_once(&fs, 100).await.unwrap();
+    let before = engine.search_hybrid("xylophone", 5).unwrap();
+    assert!(before.iter().any(|h| h.ino == beta_attr.ino));
+
+    // Overwrite beta.rs by renaming alpha.rs over it: overwritten beta inode must leave the index.
+    let src_dir = fs.resolve_path("/repo/src").await.unwrap();
+    fs.meta
+        .rename(src_dir.ino, "alpha.rs", src_dir.ino, "beta.rs", "/repo/src/beta.rs")
+        .await
+        .unwrap();
+    engine.sync_wal_once(&fs, 100).await.unwrap();
+    let after_overwrite = engine.search_hybrid("xylophone", 5).unwrap();
+    assert!(
+        after_overwrite.iter().all(|h| h.ino != beta_attr.ino),
+        "overwritten destination inode must be removed from search index: {after_overwrite:?}"
+    );
+    let alpha_hits = engine.search_hybrid("quartz", 5).unwrap();
+    assert_eq!(alpha_hits.len(), 1);
+    assert_eq!(alpha_hits[0].path, "/repo/src/beta.rs");
+
+    // Rename beta.rs into excluded node_modules/: it must be de-indexed immediately.
+    let nm_dir = fs.resolve_path("/repo/node_modules").await.unwrap();
+    fs.meta
+        .rename(
+            src_dir.ino,
+            "beta.rs",
+            nm_dir.ino,
+            "beta.rs",
+            "/repo/node_modules/beta.rs",
+        )
+        .await
+        .unwrap();
+    engine.sync_wal_once(&fs, 100).await.unwrap();
+    assert!(
+        engine.search_hybrid("quartz", 5).unwrap().is_empty(),
+        "file renamed into excluded path must be removed from search index"
+    );
+}

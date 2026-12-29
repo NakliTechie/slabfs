@@ -341,6 +341,10 @@ impl HybridSearchEngine {
                 }
                 MutationKind::PutFile | MutationKind::Rename => {
                     if is_excluded_path(&ev.path) {
+                        if ev.kind == MutationKind::Rename {
+                            self.remove_inode(ev.ino);
+                            dirty = true;
+                        }
                         self.files_skipped_excluded.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
