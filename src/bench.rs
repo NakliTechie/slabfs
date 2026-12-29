@@ -1,9 +1,9 @@
 //! Reproducible benchmark suite for `slabfs`:
-//! 1. Small-file developer storm (`npm install`-like tree: 1,500 files) comparing
-//!    local NVMe (`std::fs`), naive 1:1 object-store PUTs, and `slabfs` (FastCDC
-//!    slabs + SlateDB + Hybrid RAM/NVMe cache).
-//! 2. Concurrent foreground writes + live hybrid BM25/AST-vector `RRF` search
-//!    measuring p50/p95 query latency and indexing isolation.
+//! 1. Small-file developer storm (`npm install`-like tree) comparing local NVMe
+//!    (`std::fs`), naive 1:1 object-store PUTs, and `slabfs` (FastCDC slabs +
+//!    SlateDB + Hybrid RAM/NVMe cache).
+//! 2. Sequential foreground writes followed by async WAL sync and hybrid
+//!    BM25/AST-vector `RRF` search measuring p50/p95 query latency.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -78,7 +78,7 @@ fn percentile_ms(sorted: &[f64], q: f64) -> f64 {
     let idx = (((q / 100.0) * sorted.len() as f64).ceil() as usize)
         .saturating_sub(1)
         .min(sorted.len() - 1);
-    (sorted[idx] * 1000.0).round() / 1000.0
+    round_decimals(sorted[idx], 3)
 }
 
 pub async fn run_full_benchmark(num_packages: usize) -> Result<BenchReport> {
@@ -113,9 +113,9 @@ pub async fn run_full_benchmark(num_packages: usize) -> Result<BenchReport> {
     let local_metrics = StormMetrics {
         label: "local_nvme (std::fs)".to_string(),
         files: n_files,
-        write_ms: round2(local_write_ms),
-        files_per_sec: round1(n_files as f64 / (local_write_ms / 1000.0)),
-        warm_read_ms: round2(local_read_ms),
+        write_ms: round_decimals(local_write_ms, 2),
+        files_per_sec: round_decimals(n_files as f64 / (local_write_ms / 1000.0), 1),
+        warm_read_ms: round_decimals(local_read_ms, 2),
         object_puts: n_files as u64,
         raw_bytes,
         stored_bytes: raw_bytes,
@@ -146,9 +146,9 @@ pub async fn run_full_benchmark(num_packages: usize) -> Result<BenchReport> {
     let naive_metrics = StormMetrics {
         label: "naive_1to1_object_store".to_string(),
         files: n_files,
-        write_ms: round2(naive_write_ms),
-        files_per_sec: round1(n_files as f64 / (naive_write_ms / 1000.0)),
-        warm_read_ms: round2(naive_read_ms),
+        write_ms: round_decimals(naive_write_ms, 2),
+        files_per_sec: round_decimals(n_files as f64 / (naive_write_ms / 1000.0), 1),
+        warm_read_ms: round_decimals(naive_read_ms, 2),
         object_puts: n_files as u64,
         raw_bytes,
         stored_bytes: raw_bytes,
@@ -187,13 +187,13 @@ pub async fn run_full_benchmark(num_packages: usize) -> Result<BenchReport> {
     let slab_metrics = StormMetrics {
         label: "slabfs (FastCDC+SlateDB+HybridCache)".to_string(),
         files: n_files,
-        write_ms: round2(slab_write_ms),
-        files_per_sec: round1(n_files as f64 / (slab_write_ms / 1000.0)),
-        warm_read_ms: round2(slab_read_ms),
+        write_ms: round_decimals(slab_write_ms, 2),
+        files_per_sec: round_decimals(n_files as f64 / (slab_write_ms / 1000.0), 1),
+        warm_read_ms: round_decimals(slab_read_ms, 2),
         object_puts: s_stats.slabs_flushed,
         raw_bytes,
         stored_bytes: stored,
-        space_reduction_x: round2(raw_bytes as f64 / stored as f64),
+        space_reduction_x: round_decimals(raw_bytes as f64 / stored as f64, 2),
     };
 
     // 4. Async WAL-tailing hybrid search over 120 Rust/JS source files + excluded node_modules
@@ -227,7 +227,7 @@ pub async fn run_full_benchmark(num_packages: usize) -> Result<BenchReport> {
     let search_metrics = SearchBenchMetrics {
         workspace_source_files: n_src,
         excluded_dep_files: idx_stats.files_skipped_excluded as usize,
-        wal_sync_ms: round2(wal_sync_ms),
+        wal_sync_ms: round_decimals(wal_sync_ms, 2),
         queries,
         query_p50_ms: percentile_ms(&q_lat_ms, 50.0),
         query_p95_ms: percentile_ms(&q_lat_ms, 95.0),
@@ -248,10 +248,7 @@ pub async fn run_full_benchmark(num_packages: usize) -> Result<BenchReport> {
     })
 }
 
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+fn round_decimals(v: f64, places: i32) -> f64 {
+    let scale = 10f64.powi(places);
+    (v * scale).round() / scale
 }
